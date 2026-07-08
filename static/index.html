@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Tooth UV Segmentation Prototype</title>
+    <link rel="stylesheet" href="/static/css/style.css" />
+  </head>
+  <body>
+    <main class="app">
+      <aside class="panel">
+        <div class="brand">Tooth UV Prototype</div>
+
+        <label class="field">
+          <span>Case</span>
+          <select id="caseSelect"></select>
+        </label>
+        <div class="meta" id="caseMeta">Loading cases...</div>
+
+        <section class="section">
+          <div class="section-title">Crop</div>
+          <label class="field compact">
+            <span>Radius</span>
+            <input id="radiusSlider" type="range" min="2" max="18" step="0.5" value="7" />
+          </label>
+          <div class="value-row">
+            <span id="radiusValue">7 mm</span>
+            <button id="flipViewButton" type="button">Flip view</button>
+          </div>
+          <button id="resetViewButton" class="wide" type="button">Reset view</button>
+          <div class="meta" id="cropStatus">Click a tooth to select a rough crop.</div>
+        </section>
+
+        <section class="section">
+          <div class="section-title">UV Polygon</div>
+          <div class="segmented">
+            <button id="textureButton" class="active" type="button">Texture</button>
+            <button id="curvatureButton" type="button">Curvature</button>
+          </div>
+          <div class="button-row">
+            <button id="undoButton" type="button">Undo</button>
+            <button id="clearButton" type="button">Clear</button>
+          </div>
+          <button id="saveInstanceButton" class="primary wide" type="button" disabled>Save instance</button>
+          <div class="meta" id="uvStatus">Generate a crop to annotate in UV space.</div>
+        </section>
+
+        <section class="section">
+          <div class="section-title">Instances</div>
+          <div id="instanceList" class="instance-list"></div>
+          <button id="saveAllButton" class="wide" type="button" disabled>Save annotations</button>
+          <div class="meta" id="saveStatus">No saved annotation yet.</div>
+        </section>
+      </aside>
+
+      <section class="workspace">
+        <div class="viewport">
+          <div id="canvasHost"></div>
+          <div class="topbar">
+            <span id="toolStatus">Loading...</span>
+            <span id="faceStatus"></span>
+          </div>
+        </div>
+        <div class="uv-panel">
+          <canvas id="uvCanvas"></canvas>
+        </div>
+      </section>
+    </main>
+    <script type="module" src="/static/js/app.js"></script>
+  </body>
+</html>

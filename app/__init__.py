@@ -1,0 +1,1 @@
+"""Tooth segmentation UV prototype."""
