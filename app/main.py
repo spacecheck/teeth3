@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
 from .mesh import ObjMesh, compact_submesh, count_boundary_loops, parse_obj, select_cylinder_crop
+from .topology import surface_genus
 from .models import (
     AnnotationInstance,
     AnnotationPayload,
@@ -144,17 +145,35 @@ def _make_preview(mesh: ObjMesh, original_face_ids: np.ndarray, message: str | N
         local_vertices, local_faces, _ = compact_submesh(mesh, original_face_ids)
         vertex_count = len(local_vertices)
         boundary_loop_count = count_boundary_loops(local_faces)
+        handle_count = surface_genus(local_faces, boundary_loop_count)
     else:
         vertex_count = 0
         boundary_loop_count = 0
-    ok_for_uv = boundary_loop_count == 1 and len(original_face_ids) >= 4
+        handle_count = 0
+    hole_count = max(0, boundary_loop_count - 1)
+    ok_for_uv = boundary_loop_count >= 1 and len(original_face_ids) >= 4
+    if message:
+        note = message
+    elif not ok_for_uv:
+        note = "Crop needs at least one open boundary loop; adjust the radius."
+    elif hole_count or handle_count:
+        parts = []
+        if hole_count:
+            parts.append(f"{hole_count} tunnel opening{'s' if hole_count != 1 else ''} will be filled")
+        if handle_count:
+            parts.append(f"{handle_count} handle{'s' if handle_count != 1 else ''} will be cut at the shortest loop")
+        note = "Auto-repair: " + ", ".join(parts) + "."
+    else:
+        note = None
     return CropPreview(
         selected_face_ids=[int(x) for x in original_face_ids],
         face_count=int(len(original_face_ids)),
         vertex_count=int(vertex_count),
         boundary_loop_count=int(boundary_loop_count),
+        handle_count=int(handle_count),
+        hole_count=int(hole_count),
         ok_for_uv=ok_for_uv,
-        message=message if message else None if ok_for_uv else "Adjust crop radius until the crop has one open boundary loop.",
+        message=note,
     )
 
 
@@ -222,6 +241,13 @@ def uv_crop(case_id: str, payload: CropRequest) -> UVCropResponse:
         texture_uvs=texture_uvs_for_crop(mesh, crop.original_face_ids),
         face_materials=face_materials_for_crop(mesh, crop.original_face_ids),
         curvature=[float(x) for x in crop.curvature],
+        virtual_faces=crop.virtual_faces.tolist(),
+        virtual_patches=[
+            {"rim": [int(v) for v in patch["rim"]], "centroid": int(patch["centroid"]), "kind": patch["kind"]}
+            for patch in crop.virtual_patches
+        ],
+        holes_filled=int(crop.holes_filled),
+        handles_cut=int(crop.handles_cut),
         neighbor_boundaries=reusable_boundaries(annotation, crop),
     )
 
@@ -292,7 +318,7 @@ def run() -> None:
     print("Serving Tooth Segmentation UV Prototype")
     print("Local: http://127.0.0.1:8000")
     print(f"LAN:   http://{_lan_ip()}:8000")
-    uvicorn.run("app.main:app", host="0.0.0.0", port=8000, reload=False)
+    uvicorn.run("app.main:app", host="0.0.0.0", port=8080, reload=False)
 
 
 if __name__ == "__main__":

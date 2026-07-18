@@ -123,6 +123,10 @@ const boundaryGroup = new THREE.Group();
 boundaryGroup.renderOrder = 30;
 scene.add(boundaryGroup);
 
+const cropRimGroup = new THREE.Group();
+cropRimGroup.renderOrder = 35;
+scene.add(cropRimGroup);
+
 init();
 
 async function init() {
@@ -415,8 +419,11 @@ async function requestCropPreview(request) {
     if (!response.ok) throw new Error(await response.text());
     state.cropPreview = await response.json();
     state.cropRequest = request;
-    els.cropStatus.textContent = `${state.cropPreview.face_count.toLocaleString()} faces, ${state.cropPreview.boundary_loop_count} boundary loop${state.cropPreview.boundary_loop_count === 1 ? '' : 's'}.`;
-    tintCropPreview(state.cropPreview.selected_face_ids);
+    const preview = state.cropPreview;
+    let text = `${preview.face_count.toLocaleString()} faces, ${preview.boundary_loop_count} boundary loop${preview.boundary_loop_count === 1 ? '' : 's'}.`;
+    if (preview.message) text += ` ${preview.message}`;
+    els.cropStatus.textContent = text;
+    tintCropPreview(preview.selected_face_ids);
   } catch (error) {
     els.cropStatus.textContent = String(error.message ?? error);
   }
@@ -449,8 +456,14 @@ async function generateUvCrop(requestOverride = null) {
     state.uvViewOffsetX = 0;
     state.uvViewOffsetY = 0;
     computeUvTransform();
-    els.cropStatus.textContent = `${state.currentCrop.face_count.toLocaleString()} crop faces, ${state.currentCrop.boundary_loop_count} boundary loop.`;
-    els.uvStatus.textContent = `${state.currentCrop.face_count.toLocaleString()} crop faces. UV raster: 2600 x 2600 px.`;
+    const crop = state.currentCrop;
+    const repairs = [];
+    if (crop.holes_filled) repairs.push(`${crop.holes_filled} tunnel opening${crop.holes_filled === 1 ? '' : 's'} filled`);
+    if (crop.handles_cut) repairs.push(`${crop.handles_cut} handle${crop.handles_cut === 1 ? '' : 's'} cut`);
+    const repairText = repairs.length ? ` Repaired: ${repairs.join(', ')} (hatched areas are not real surface).` : '';
+    els.cropStatus.textContent = `${crop.face_count.toLocaleString()} crop faces, ${crop.boundary_loop_count} boundary loop${crop.boundary_loop_count === 1 ? '' : 's'}.${repairText}`;
+    els.uvStatus.textContent = `${crop.face_count.toLocaleString()} crop faces.${repairText}`;
+    renderCropRims3d();
     drawUv();
     updatePolygonControls();
     window.setTimeout(warmUvBackgrounds, 0);
@@ -523,6 +536,7 @@ function drawUv() {
   }
   computeUvTransform();
   drawUvBackground(ctx, rect, dpr);
+  drawVirtualRims(ctx);
   drawNeighborBoundaries(ctx);
   drawPolygon(ctx);
   drawNeighborBoundaryHandles(ctx);
@@ -570,7 +584,60 @@ function buildUvBackground(key, mode) {
   bgCtx.fillRect(0, 0, width, height);
   if (mode === 'texture') drawTexturedUv(bgCtx, map, true);
   else drawCurvatureUv(bgCtx, map, true);
+  drawVirtualFaces(bgCtx, map);
   return { key, canvas, minX, maxY, scale, padX: pad, padY: pad };
+}
+
+let hatchPattern = null;
+
+function getHatchPattern(ctx) {
+  if (hatchPattern) return hatchPattern;
+  const tile = document.createElement('canvas');
+  tile.width = 12;
+  tile.height = 12;
+  const tileCtx = tile.getContext('2d');
+  tileCtx.fillStyle = '#1b1d1b';
+  tileCtx.fillRect(0, 0, 12, 12);
+  tileCtx.strokeStyle = '#3d4a44';
+  tileCtx.lineWidth = 2;
+  tileCtx.beginPath();
+  tileCtx.moveTo(-3, 15);
+  tileCtx.lineTo(15, -3);
+  tileCtx.moveTo(-3, 3);
+  tileCtx.lineTo(3, -3);
+  tileCtx.moveTo(9, 15);
+  tileCtx.lineTo(15, 9);
+  tileCtx.stroke();
+  hatchPattern = ctx.createPattern(tile, 'repeat');
+  return hatchPattern;
+}
+
+function drawVirtualFaces(ctx, mapPoint = uvToCanvas) {
+  const crop = state.currentCrop;
+  if (!crop?.virtual_faces?.length) return;
+  const pattern = getHatchPattern(ctx);
+  for (const tri of crop.virtual_faces) {
+    fillTri(ctx, tri.map((idx) => mapPoint(crop.uv[idx])), pattern, true);
+  }
+}
+
+function drawVirtualRims(ctx) {
+  const crop = state.currentCrop;
+  if (!crop?.virtual_patches?.length) return;
+  ctx.save();
+  ctx.lineWidth = 2;
+  ctx.setLineDash([6, 4]);
+  for (const patch of crop.virtual_patches) {
+    ctx.strokeStyle = patch.kind === 'handle' ? '#e8845c' : '#8a93a8';
+    const pts = patch.rim.map((idx) => uvToCanvas(crop.uv[idx]));
+    if (pts.length < 3) continue;
+    ctx.beginPath();
+    ctx.moveTo(pts[0][0], pts[0][1]);
+    for (const p of pts.slice(1)) ctx.lineTo(p[0], p[1]);
+    ctx.closePath();
+    ctx.stroke();
+  }
+  ctx.restore();
 }
 
 function warmUvBackgrounds() {
@@ -727,8 +794,12 @@ function mergeLocalNeighborBoundaries() {
       currentStart = null;
     };
 
+    let previousLoop = null;
     for (let index = 0; index < boundary.length; index += 1) {
       const point = boundary[index];
+      const pointLoop = point.loop ?? 0;
+      if (previousLoop !== null && pointLoop !== previousLoop) flushRun(index - 1);
+      previousLoop = pointLoop;
       const localFace = localByOriginal.get(point.face_id);
       const bary = point.barycentric;
       if (localFace === undefined || !bary || bary.some((value) => value === null)) {
@@ -745,7 +816,8 @@ function mergeLocalNeighborBoundaries() {
       currentIndices.push(index);
     }
     flushRun(boundary.length - 1);
-    if (runs.length > 1 && runs[0].start === 0 && runs[runs.length - 1].end === boundary.length - 1) {
+    const sameLoopEnds = boundary.length > 0 && (boundary[0].loop ?? 0) === (boundary[boundary.length - 1].loop ?? 0);
+    if (sameLoopEnds && runs.length > 1 && runs[0].start === 0 && runs[runs.length - 1].end === boundary.length - 1) {
       const first = runs.shift();
       const last = runs.pop();
       runs.unshift({
@@ -1359,10 +1431,16 @@ async function saveCurrentInstance() {
 }
 
 function applySharedBoundaryUpdates(projectedBoundary) {
+  const byPolygonIndex = new Map();
+  for (const point of projectedBoundary) {
+    if (point.polygon_index !== null && point.polygon_index !== undefined) {
+      byPolygonIndex.set(point.polygon_index, point);
+    }
+  }
   const updates = [];
   for (let i = 0; i < state.polygonRefs.length; i += 1) {
     const ref = state.polygonRefs[i];
-    const point = projectedBoundary[i];
+    const point = byPolygonIndex.get(i);
     if (!ref?.instanceId || ref.sourceIndex === null || !point || point.face_id < 0) continue;
     updates.push({ instanceId: ref.instanceId, sourceIndex: ref.sourceIndex, point });
   }
@@ -1414,18 +1492,44 @@ function renderSavedInstances() {
   requestRender();
 }
 
+function renderCropRims3d() {
+  cropRimGroup.clear();
+  const crop = state.currentCrop;
+  if (!crop?.virtual_patches?.length) {
+    requestRender();
+    return;
+  }
+  for (const patch of crop.virtual_patches) {
+    const pts = patch.rim.map((idx) => new THREE.Vector3(...crop.local_vertices[idx]));
+    if (pts.length < 3) continue;
+    pts.push(pts[0].clone());
+    const line = new THREE.Line(
+      new THREE.BufferGeometry().setFromPoints(pts),
+      new THREE.LineBasicMaterial({ color: patch.kind === 'handle' ? 0xe8845c : 0x8a93a8, depthTest: false })
+    );
+    cropRimGroup.add(line);
+  }
+  requestRender();
+}
+
 function drawBoundary3d(instance, color) {
-  const points = instance.exact_boundary
-    .filter((p) => p.xyz?.every((v) => v !== null))
-    .map((p) => new THREE.Vector3(...p.xyz));
-  if (points.length < 2) return;
-  points.push(points[0].clone());
-  const line = new THREE.Line(
-    new THREE.BufferGeometry().setFromPoints(points),
-    new THREE.LineBasicMaterial({ color, linewidth: 2, depthTest: false })
-  );
-  line.renderOrder = 40;
-  boundaryGroup.add(line);
+  const loops = new Map();
+  for (const point of instance.exact_boundary) {
+    if (!point.xyz?.every((v) => v !== null)) continue;
+    const loopId = point.loop ?? 0;
+    if (!loops.has(loopId)) loops.set(loopId, []);
+    loops.get(loopId).push(new THREE.Vector3(...point.xyz));
+  }
+  for (const points of loops.values()) {
+    if (points.length < 2) continue;
+    const closed = [...points, points[0].clone()];
+    const line = new THREE.Line(
+      new THREE.BufferGeometry().setFromPoints(closed),
+      new THREE.LineBasicMaterial({ color, linewidth: 2, depthTest: false })
+    );
+    line.renderOrder = 40;
+    boundaryGroup.add(line);
+  }
 }
 
 function tintCropPreview(faceIds) {
@@ -1621,6 +1725,7 @@ function clearScene() {
     });
   }
   boundaryGroup.clear();
+  cropRimGroup.clear();
   state.meshObject = null;
   state.meshes = [];
   state.faceRecords = [];

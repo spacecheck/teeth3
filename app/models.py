@@ -44,6 +44,8 @@ class CropPreview(BaseModel):
     face_count: int
     vertex_count: int
     boundary_loop_count: int
+    handle_count: int = 0
+    hole_count: int = 0
     ok_for_uv: bool
     message: str | None = None
 
@@ -57,6 +59,10 @@ class UVCropResponse(CropPreview):
     texture_uvs: list[list[list[float | None]]]
     face_materials: list[str | None]
     curvature: list[float]
+    virtual_faces: list[list[int]] = Field(default_factory=list)
+    virtual_patches: list[dict[str, Any]] = Field(default_factory=list)
+    holes_filled: int = 0
+    handles_cut: int = 0
     neighbor_boundaries: list[dict[str, Any]] = Field(default_factory=list)
 
 
