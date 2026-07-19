@@ -3,7 +3,15 @@ from __future__ import annotations
 import numpy as np
 
 from app.mesh import count_boundary_loops
-from app.topology import make_disk, ordered_boundary_loops, shortest_nonseparating_cycle, surface_genus
+from app.topology import (
+    _build_edge_faces,
+    _edge_key,
+    _homology_edge_signatures,
+    make_disk,
+    ordered_boundary_loops,
+    shortest_nonseparating_cycle,
+    surface_genus,
+)
 from app.uv import project_polygon_to_surface
 
 
@@ -97,6 +105,33 @@ def test_shortest_cycle_finds_torus_waist() -> None:
     length = float(np.linalg.norm(pts - np.roll(pts, -1, axis=0), axis=1).sum())
     # the tube waist has circumference ~2*pi*minor; allow discretization slack
     assert length < 1.5 * 2 * np.pi * 1.0
+
+
+def test_homology_signatures_complete_under_relabeling() -> None:
+    # The signature basis must not depend on vertex enumeration order. The old
+    # (uncapped) construction lost handle generators for some orderings, which
+    # disabled the non-separating prefilter and produced monster handle cuts.
+    vertices, faces = torus_mesh()
+    nv = 12
+    # Remove a 6x6 patch of quads: a single boundary loop long enough that the
+    # uncapped dual forest fragments along it (short boundaries mask the bug).
+    removed = {2 * (i * nv + j) + k for i in range(6) for j in range(6) for k in (0, 1)}
+    faces = faces[[k for k in range(len(faces)) if k not in removed]].astype(np.int64)
+    rng = np.random.default_rng(0)
+    for _ in range(10):
+        perm = rng.permutation(len(vertices)).astype(np.int64)
+        relabeled = perm[faces]
+        signatures = _homology_edge_signatures(relabeled, _build_edge_faces(relabeled))
+        used_bits = 0
+        for value in signatures.values():
+            used_bits |= value
+        assert bin(used_bits).count("1") == 2  # complete basis: 2g leftover bits
+        for i in (9, 14, 20):  # meridian rings away from the opened patch
+            ring = [int(perm[i * nv + j]) for j in range(nv)]
+            sig = 0
+            for k in range(nv):
+                sig ^= signatures.get(_edge_key(ring[k], ring[(k + 1) % nv]), 0)
+            assert sig != 0  # non-separating waist ring must be visible to the prefilter
 
 
 def make_crop_with_hole() -> dict:

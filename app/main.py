@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .mesh import ObjMesh, compact_submesh, count_boundary_loops, parse_obj, select_cylinder_crop
@@ -22,7 +22,6 @@ from .models import (
     CropRequest,
     MeshMeta,
     ProjectPolygonRequest,
-    UVCropResponse,
 )
 from .uv import build_uv_crop, face_materials_for_crop, project_polygon_to_surface, reusable_boundaries, texture_uvs_for_crop
 
@@ -166,7 +165,7 @@ def _make_preview(mesh: ObjMesh, original_face_ids: np.ndarray, message: str | N
     else:
         note = None
     return CropPreview(
-        selected_face_ids=[int(x) for x in original_face_ids],
+        selected_face_ids=np.asarray(original_face_ids).tolist(),
         face_count=int(len(original_face_ids)),
         vertex_count=int(vertex_count),
         boundary_loop_count=int(boundary_loop_count),
@@ -211,15 +210,18 @@ def get_mesh_meta(case_id: str) -> MeshMeta:
     return _mesh_meta(case_id)
 
 
-@app.post("/api/cases/{case_id}/crop-preview", response_model=CropPreview)
-def crop_preview(case_id: str, payload: CropRequest) -> CropPreview:
+@app.post("/api/cases/{case_id}/crop-preview", response_model=None)
+def crop_preview(case_id: str, payload: CropRequest) -> Response:
     _get_case(case_id)
     mesh = _load_mesh(case_id)
-    return _make_preview(mesh, _select_crop(case_id, payload))
+    preview = _make_preview(mesh, _select_crop(case_id, payload))
+    # Serialized directly: FastAPI's jsonable_encoder is slower than the crop itself
+    # on payloads with tens of thousands of face ids.
+    return Response(json.dumps(preview.model_dump()), media_type="application/json")
 
 
-@app.post("/api/cases/{case_id}/uv-crop", response_model=UVCropResponse)
-def uv_crop(case_id: str, payload: CropRequest) -> UVCropResponse:
+@app.post("/api/cases/{case_id}/uv-crop", response_model=None)
+def uv_crop(case_id: str, payload: CropRequest) -> Response:
     _get_case(case_id)
     mesh = _load_mesh(case_id)
     original_face_ids = _select_crop(case_id, payload)
@@ -231,25 +233,26 @@ def uv_crop(case_id: str, payload: CropRequest) -> UVCropResponse:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     annotation = _read_annotation(case_id).model_dump()
-    return UVCropResponse(
+    body = {
         **preview.model_dump(),
-        local_vertices=crop.local_vertices.tolist(),
-        local_faces=crop.local_faces.tolist(),
-        original_vertex_ids=[int(x) for x in crop.original_vertex_ids],
-        original_face_ids=[int(x) for x in crop.original_face_ids],
-        uv=crop.uv.tolist(),
-        texture_uvs=texture_uvs_for_crop(mesh, crop.original_face_ids),
-        face_materials=face_materials_for_crop(mesh, crop.original_face_ids),
-        curvature=[float(x) for x in crop.curvature],
-        virtual_faces=crop.virtual_faces.tolist(),
-        virtual_patches=[
+        "local_vertices": crop.local_vertices.tolist(),
+        "local_faces": crop.local_faces.tolist(),
+        "original_vertex_ids": crop.original_vertex_ids.tolist(),
+        "original_face_ids": crop.original_face_ids.tolist(),
+        "uv": crop.uv.tolist(),
+        "texture_uvs": texture_uvs_for_crop(mesh, crop.original_face_ids),
+        "face_materials": face_materials_for_crop(mesh, crop.original_face_ids),
+        "curvature": crop.curvature.tolist(),
+        "virtual_faces": crop.virtual_faces.tolist(),
+        "virtual_patches": [
             {"rim": [int(v) for v in patch["rim"]], "centroid": int(patch["centroid"]), "kind": patch["kind"]}
             for patch in crop.virtual_patches
         ],
-        holes_filled=int(crop.holes_filled),
-        handles_cut=int(crop.handles_cut),
-        neighbor_boundaries=reusable_boundaries(annotation, crop),
-    )
+        "holes_filled": int(crop.holes_filled),
+        "handles_cut": int(crop.handles_cut),
+        "neighbor_boundaries": reusable_boundaries(annotation, crop),
+    }
+    return Response(json.dumps(body), media_type="application/json")
 
 
 @app.get("/api/cases/{case_id}/annotation", response_model=AnnotationPayload)

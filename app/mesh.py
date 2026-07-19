@@ -1,11 +1,20 @@
 from __future__ import annotations
 
-from collections import defaultdict, deque
+from collections import defaultdict
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
 
 import numpy as np
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
+
+
+def _sorted_edges(faces: np.ndarray) -> np.ndarray:
+    faces = np.asarray(faces, dtype=np.int64)
+    edges = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
+    edges.sort(axis=1)
+    return edges
 
 
 @dataclass(frozen=True)
@@ -22,29 +31,25 @@ class ObjMesh:
         return self.vertices[self.faces].mean(axis=1)
 
     @cached_property
-    def adjacency(self) -> list[list[int]]:
-        edge_faces: dict[tuple[int, int], list[int]] = defaultdict(list)
-        for face_id, tri in enumerate(self.faces):
-            for a, b in ((tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])):
-                edge_faces[tuple(sorted((int(a), int(b))))].append(face_id)
-
-        neighbors = [set() for _ in range(len(self.faces))]
-        for items in edge_faces.values():
-            if len(items) < 2:
-                continue
-            for i, face_a in enumerate(items):
-                for face_b in items[i + 1 :]:
-                    neighbors[face_a].add(face_b)
-                    neighbors[face_b].add(face_a)
-        return [sorted(items) for items in neighbors]
-
-    @cached_property
-    def edge_use_counts(self) -> dict[tuple[int, int], int]:
-        counts: dict[tuple[int, int], int] = defaultdict(int)
-        for tri in self.faces:
-            for a, b in ((tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])):
-                counts[tuple(sorted((int(a), int(b))))] += 1
-        return counts
+    def face_adjacency_pairs(self) -> np.ndarray:
+        """Pairs of face ids sharing an edge, shape (n, 2)."""
+        edges = _sorted_edges(self.faces)
+        codes = edges[:, 0] * (len(self.vertices) + 1) + edges[:, 1]
+        face_ids = np.tile(np.arange(len(self.faces), dtype=np.int64), 3)
+        order = np.argsort(codes, kind="stable")
+        codes = codes[order]
+        face_ids = face_ids[order]
+        pairs: list[np.ndarray] = []
+        same = codes[1:] == codes[:-1]
+        run_pair = np.flatnonzero(same)
+        pairs_array = np.stack([face_ids[run_pair], face_ids[run_pair + 1]], axis=1)
+        # Runs longer than 2 (non-manifold edges) need the remaining cross pairs.
+        triple = np.flatnonzero(same[1:] & same[:-1])
+        if len(triple):
+            extra = [np.stack([face_ids[triple], face_ids[triple + 2]], axis=1)]
+            pairs = [pairs_array] + extra
+            return np.concatenate(pairs).astype(np.int32)
+        return pairs_array.astype(np.int32)
 
 
 def parse_mtl(path: Path | None) -> dict[str, str | None]:
@@ -129,21 +134,21 @@ def select_cylinder_crop(mesh: ObjMesh, hit_face_id: int, hit_point: np.ndarray,
     centroid_dist = np.linalg.norm(rel_centroids - np.sum(rel_centroids * axis, axis=1, keepdims=True) * axis, axis=1)
     candidate = (centroid_dist <= radius) | np.any(vertex_dist <= radius, axis=1)
 
-    selected: list[int] = []
-    visited = np.zeros(len(mesh.faces), dtype=bool)
-    queue: deque[int] = deque([hit_face_id])
-    visited[hit_face_id] = True
-    while queue:
-        face = queue.popleft()
-        if not candidate[face]:
-            continue
-        selected.append(face)
-        for next_face in mesh.adjacency[face]:
-            if visited[next_face] or not candidate[next_face]:
-                continue
-            visited[next_face] = True
-            queue.append(next_face)
-    return np.asarray(selected, dtype=np.int32)
+    if not candidate[hit_face_id]:
+        return np.empty(0, dtype=np.int32)
+    candidate_ids = np.flatnonzero(candidate)
+    local = np.full(len(mesh.faces), -1, dtype=np.int64)
+    local[candidate_ids] = np.arange(len(candidate_ids))
+    pairs = mesh.face_adjacency_pairs
+    keep = candidate[pairs[:, 0]] & candidate[pairs[:, 1]]
+    sub = local[pairs[keep]]
+    graph = csr_matrix(
+        (np.ones(len(sub), dtype=np.int8), (sub[:, 0], sub[:, 1])),
+        shape=(len(candidate_ids), len(candidate_ids)),
+    )
+    _count, labels = connected_components(graph, directed=False)
+    selected = candidate_ids[labels == labels[local[hit_face_id]]]
+    return selected.astype(np.int32)
 
 
 def compact_submesh(mesh: ObjMesh, original_face_ids: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -155,12 +160,13 @@ def compact_submesh(mesh: ObjMesh, original_face_ids: np.ndarray) -> tuple[np.nd
 
 
 def count_boundary_loops(local_faces: np.ndarray) -> int:
-    edge_counts: dict[tuple[int, int], int] = defaultdict(int)
-    for tri in local_faces:
-        for a, b in ((tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])):
-            edge_counts[tuple(sorted((int(a), int(b))))] += 1
-    boundary_edges = [edge for edge, count in edge_counts.items() if count == 1]
-    if not boundary_edges:
+    if not len(local_faces):
+        return 0
+    edges = _sorted_edges(local_faces)
+    codes = edges[:, 0] * (int(edges.max()) + 1) + edges[:, 1]
+    unique_codes, first_index, counts = np.unique(codes, return_index=True, return_counts=True)
+    boundary_edges = edges[first_index[counts == 1]].tolist()
+    if not len(boundary_edges):
         return 0
     adjacency: dict[int, list[int]] = defaultdict(list)
     for a, b in boundary_edges:

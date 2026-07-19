@@ -5,6 +5,8 @@ from typing import Any
 
 import igl
 import numpy as np
+import shapely
+from scipy.sparse.linalg import spsolve
 from shapely.geometry import Point, Polygon
 
 from .mesh import ObjMesh, compact_submesh, count_boundary_loops
@@ -35,8 +37,7 @@ def build_uv_crop(mesh: ObjMesh, original_face_ids: np.ndarray) -> UVCrop:
     disk = make_disk(local_vertices, local_faces)
 
     try:
-        _pd1, _pd2, pv1, pv2, _bad = igl.principal_curvature(local_vertices, local_faces.astype(np.int64))
-        base_curvature = 0.5 * (pv1 + pv2)
+        base_curvature = _smoothed_mean_curvature(local_vertices, local_faces.astype(np.int64))
     except Exception:
         base_curvature = np.zeros(len(local_vertices), dtype=np.float64)
 
@@ -69,17 +70,35 @@ def build_uv_crop(mesh: ObjMesh, original_face_ids: np.ndarray) -> UVCrop:
     )
 
 
+def _smoothed_mean_curvature(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
+    """Signed mean curvature from the cotangent Laplacian, mildly smoothed.
+
+    Matches 0.5 * (k1 + k2) from quadric fitting closely at a fraction of the cost;
+    one implicit smoothing step (t = mean edge length squared) removes the per-vertex
+    noise of the discrete operator.
+    """
+    laplacian = igl.cotmatrix(vertices, faces)
+    mass = igl.massmatrix(vertices, faces, igl.MASSMATRIX_TYPE_VORONOI)
+    mass_diagonal = np.maximum(mass.diagonal(), 1e-16)
+    curvature_normal = -0.5 * (laplacian @ vertices) / mass_diagonal[:, None]
+    normals = igl.per_vertex_normals(vertices, faces)
+    curvature = np.einsum("ij,ij->i", curvature_normal, normals)
+    edge_lengths = np.linalg.norm(vertices[faces[:, 0]] - vertices[faces[:, 1]], axis=1)
+    t = float(np.mean(edge_lengths)) ** 2
+    smoothed = spsolve((mass - t * laplacian).tocsc(), mass @ curvature)
+    return np.nan_to_num(np.asarray(smoothed, dtype=np.float64))
+
+
 def texture_uvs_for_crop(mesh: ObjMesh, original_face_ids: np.ndarray) -> list[list[list[float | None]]]:
-    result: list[list[list[float | None]]] = []
-    for face_id in original_face_ids:
-        item: list[list[float | None]] = []
-        for tex_id in mesh.face_texcoords[int(face_id)]:
-            if tex_id < 0 or tex_id >= len(mesh.texcoords):
-                item.append([None, None])
-            else:
-                uv = mesh.texcoords[int(tex_id)]
-                item.append([float(uv[0]), float(uv[1])])
-        result.append(item)
+    ids = np.asarray(original_face_ids, dtype=np.int64)
+    tex_ids = mesh.face_texcoords[ids]
+    valid = (tex_ids >= 0) & (tex_ids < len(mesh.texcoords))
+    uvs = np.zeros((len(ids), 3, 2), dtype=np.float64)
+    if mesh.texcoords.size:
+        uvs[valid] = mesh.texcoords[tex_ids[valid]]
+    result = uvs.tolist()
+    for i, j in np.argwhere(~valid):
+        result[i][j] = [None, None]
     return result
 
 
@@ -408,16 +427,16 @@ def polygon_surface_labels(
     if poly.is_empty:
         return []
 
-    labels: list[int] = []
-    for local_face, tri in enumerate(faces):
-        tri_poly = Polygon(uv[tri])
-        area = tri_poly.area
-        if area <= 1e-14:
-            continue
-        ratio = tri_poly.intersection(poly).area / area
-        if ratio >= threshold:
-            labels.append(int(original_face_ids[local_face]))
-    return labels
+    triangles = shapely.polygons(uv[faces])
+    tree = shapely.STRtree(triangles)
+    candidate_ids = np.sort(tree.query(poly))
+    if not len(candidate_ids):
+        return []
+    candidates = triangles[candidate_ids]
+    areas = shapely.area(candidates)
+    overlap = shapely.area(shapely.intersection(candidates, poly))
+    keep = (areas > 1e-14) & (overlap >= threshold * areas)
+    return [int(x) for x in original_face_ids[candidate_ids[keep]]]
 
 
 def reusable_boundaries(annotation: dict[str, Any], crop: UVCrop) -> list[dict[str, Any]]:

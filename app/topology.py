@@ -31,14 +31,17 @@ class DiskTopology:
 
 
 def ordered_boundary_loops(faces: np.ndarray) -> list[list[int]]:
-    directed: set[tuple[int, int]] = set()
-    for tri in faces:
-        for a, b in ((tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])):
-            directed.add((int(a), int(b)))
+    faces = np.asarray(faces, dtype=np.int64)
+    if not len(faces):
+        return []
+    directed = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
+    base = int(faces.max()) + 1
+    codes = np.unique(directed[:, 0] * base + directed[:, 1])
+    reverse_codes = (codes % base) * base + codes // base
+    boundary_codes = codes[~np.isin(reverse_codes, codes)]
     successor: dict[int, list[int]] = defaultdict(list)
-    for a, b in directed:
-        if (b, a) not in directed:
-            successor[a].append(b)
+    for a, b in zip((boundary_codes // base).tolist(), (boundary_codes % base).tolist()):
+        successor[a].append(b)
 
     loops: list[list[int]] = []
     visited: set[tuple[int, int]] = set()
@@ -229,6 +232,137 @@ def _fundamental_cycles(
     return cycles
 
 
+def _boundary_loop_ids(edge_faces: dict[tuple[int, int], list[int]]) -> dict[tuple[int, int], int]:
+    """Map each boundary edge to a boundary-loop id via union-find on shared vertices."""
+    boundary_edges = [edge for edge, items in edge_faces.items() if len(items) < 2]
+    parent: dict[int, int] = {}
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for a, b in boundary_edges:
+        parent.setdefault(a, a)
+        parent.setdefault(b, b)
+        parent[find(a)] = find(b)
+    roots = {find(a) for a, _b in boundary_edges}
+    root_ids = {root: i for i, root in enumerate(sorted(roots))}
+    return {edge: root_ids[find(edge[0])] for edge in boundary_edges}
+
+
+def _homology_edge_signatures(
+    all_faces: np.ndarray,
+    edge_faces: dict[tuple[int, int], list[int]],
+) -> dict[tuple[int, int], int]:
+    """Z2 homology signature per edge (tree-cotree construction on the capped surface).
+
+    Builds a primal spanning forest and a dual spanning forest; every leftover interior
+    edge e_i closes a dual cycle D_i (e_i plus the dual-forest path between its two
+    faces) and gets bit i. A cycle whose edge-signature XOR is nonzero has odd crossing
+    number with some D_i and therefore cannot bound: it is guaranteed non-separating.
+    Only edges with a nonzero signature appear in the returned map.
+
+    Each boundary loop is capped with a virtual dual node so the dual forest can cross
+    boundary edges. Without the caps the leftover count depends on traversal order: the
+    dual forest fragments along the boundary and handle generators can be absorbed into
+    it instead of becoming leftover edges, silently emptying the signature map (seen as
+    monster handle cuts on real crops). On the capped surface leftover is always 2g.
+    """
+    adjacency: dict[int, list[int]] = defaultdict(list)
+    for a, b in edge_faces:
+        adjacency[a].append(b)
+        adjacency[b].append(a)
+    tree_edges: set[tuple[int, int]] = set()
+    seen: set[int] = set()
+    for root in adjacency:
+        if root in seen:
+            continue
+        seen.add(root)
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            for neighbor in adjacency[node]:
+                if neighbor in seen:
+                    continue
+                seen.add(neighbor)
+                tree_edges.add(_edge_key(node, neighbor))
+                stack.append(neighbor)
+
+    boundary_loop_ids = _boundary_loop_ids(edge_faces)
+    face_count = len(all_faces)
+    node_count = face_count + len(set(boundary_loop_ids.values()))
+    uf = list(range(node_count))
+
+    def find(x: int) -> int:
+        while uf[x] != x:
+            uf[x] = uf[uf[x]]
+            x = uf[x]
+        return x
+
+    dual_adjacency: list[list[tuple[int, tuple[int, int]]]] = [[] for _ in range(node_count)]
+    leftover: list[tuple[tuple[int, int], int, int]] = []
+    for edge, items in edge_faces.items():
+        if edge in tree_edges:
+            continue
+        face_a = items[0]
+        face_b = items[1] if len(items) >= 2 else face_count + boundary_loop_ids[edge]
+        root_a, root_b = find(face_a), find(face_b)
+        if root_a != root_b:
+            uf[root_a] = root_b
+            dual_adjacency[face_a].append((face_b, edge))
+            dual_adjacency[face_b].append((face_a, edge))
+        else:
+            leftover.append((edge, face_a, face_b))
+    if not leftover:
+        return {}
+
+    # Euler tour of the dual forest: subtree of a face is the interval [tin, tout).
+    tin = np.zeros(node_count, dtype=np.int64)
+    tout = np.zeros(node_count, dtype=np.int64)
+    visited = np.zeros(node_count, dtype=bool)
+    child_faces: list[int] = []
+    crossing_edges: list[tuple[int, int]] = []
+    timer = 0
+    for root in range(node_count):
+        if visited[root]:
+            continue
+        visited[root] = True
+        stack: list[tuple[int, bool]] = [(root, False)]
+        while stack:
+            node, done = stack.pop()
+            if done:
+                tout[node] = timer
+                continue
+            tin[node] = timer
+            timer += 1
+            stack.append((node, True))
+            for neighbor, edge in dual_adjacency[node]:
+                if visited[neighbor]:
+                    continue
+                visited[neighbor] = True
+                child_faces.append(neighbor)
+                crossing_edges.append(edge)
+                stack.append((neighbor, False))
+
+    signatures: dict[tuple[int, int], int] = {}
+    child_array = np.asarray(child_faces, dtype=np.int64)
+    tin_child = tin[child_array]
+    tout_child = tout[child_array]
+    for bit, (edge, face_a, face_b) in enumerate(leftover):
+        mask = 1 << bit
+        signatures[edge] = signatures.get(edge, 0) ^ mask
+        # A dual-forest edge lies on the path face_a -> face_b iff exactly one endpoint
+        # is inside its child subtree.
+        in_a = (tin_child <= tin[face_a]) & (tin[face_a] < tout_child)
+        in_b = (tin_child <= tin[face_b]) & (tin[face_b] < tout_child)
+        for k in np.flatnonzero(in_a != in_b):
+            crossing = crossing_edges[int(k)]
+            signatures[crossing] = signatures.get(crossing, 0) ^ mask
+    return {edge: value for edge, value in signatures.items() if value}
+
+
 def shortest_nonseparating_cycle(
     vertices: np.ndarray,
     real_faces: np.ndarray,
@@ -244,13 +378,20 @@ def shortest_nonseparating_cycle(
     cycles. Phase 2 tightens it: pruned Dijkstra searches from vertices on the current
     best cycle look for shorter non-separating cycles until no improvement is found.
     The tunnel waist between glued teeth is a strong attractor of this descent.
+
+    Candidate cycles are prefiltered by their Z2 homology signature (nonzero signature
+    proves non-separating); the flood-fill separation test only runs as a final
+    confirmation on the few candidates that pass.
     """
     edge_faces_all = _build_edge_faces(all_faces)
+    signatures = _homology_edge_signatures(all_faces, edge_faces_all)
 
     faces64 = np.asarray(real_faces, dtype=np.int64)
     edge_pairs = np.concatenate([faces64[:, [0, 1]], faces64[:, [1, 2]], faces64[:, [2, 0]]])
     edge_pairs.sort(axis=1)
-    edge_pairs = np.unique(edge_pairs, axis=0)
+    pair_base = int(faces64.max()) + 1
+    pair_codes = np.unique(edge_pairs[:, 0] * pair_base + edge_pairs[:, 1])
+    edge_pairs = np.stack([pair_codes // pair_base, pair_codes % pair_base], axis=1)
     if forbidden:
         forbidden_array = np.fromiter(forbidden, dtype=np.int64)
         keep = ~(np.isin(edge_pairs[:, 0], forbidden_array) | np.isin(edge_pairs[:, 1], forbidden_array))
@@ -268,19 +409,26 @@ def shortest_nonseparating_cycle(
     def cycle_edge_set(cycle: list[int]) -> set[tuple[int, int]]:
         return {_edge_key(cycle[i], cycle[(i + 1) % len(cycle)]) for i in range(len(cycle))}
 
+    def cycle_signature(cycle: list[int]) -> int:
+        value = 0
+        for i in range(len(cycle)):
+            value ^= signatures.get(_edge_key(cycle[i], cycle[(i + 1) % len(cycle)]), 0)
+        return value
+
     best: list[int] | None = None
     best_length = np.inf
     fundamentals = sorted(_fundamental_cycles(adjacency, all_faces, edge_faces_all), key=cycle_length)
     for cycle in fundamentals[:200]:
+        if signatures and cycle_signature(cycle) == 0:
+            continue
         if not _cycle_separates(all_faces, edge_faces_all, cycle_edge_set(cycle)):
             best = cycle
             best_length = cycle_length(cycle)
             break
     if best is None:
         return None
-
-    face_set = {frozenset(int(v) for v in tri) for tri in all_faces}
-    neighbor_sets = {v: {n for n, _w in items} for v, items in adjacency.items()}
+    if not signatures:
+        return best  # no homology basis found; skip tightening rather than flood-fill everything
 
     # Tunnel waists are physically small, so probe with small artificial bounds first:
     # the Dijkstra radius and candidate lists stay tiny, the waist ranks at the top,
@@ -307,8 +455,7 @@ def shortest_nonseparating_cycle(
                 adjacency,
                 all_faces,
                 edge_faces_all,
-                face_set,
-                neighbor_sets,
+                signatures,
                 min(guess, best_length),
                 probe_pops,
             )
@@ -331,8 +478,7 @@ def shortest_nonseparating_cycle(
                 adjacency,
                 all_faces,
                 edge_faces_all,
-                face_set,
-                neighbor_sets,
+                signatures,
                 best_length,
                 pop_cap,
             )
@@ -350,8 +496,7 @@ def _best_cycle_through(
     adjacency: dict[int, list[tuple[int, float]]],
     all_faces: np.ndarray,
     edge_faces: dict[tuple[int, int], list[int]],
-    face_set: set[frozenset[int]],
-    neighbor_sets: dict[int, set[int]],
+    signatures: dict[tuple[int, int], int],
     bound: float,
     pop_cap: int,
 ) -> tuple[list[int], float] | None:
@@ -359,6 +504,7 @@ def _best_cycle_through(
     radius = bound / 2.0
     dist: dict[int, float] = {source: 0.0}
     parent: dict[int, int | None] = {source: None}
+    path_sig: dict[int, int] = {source: 0}
     heap: list[tuple[float, int]] = [(0.0, source)]
     reached: list[int] = []
     pops = 0
@@ -368,25 +514,33 @@ def _best_cycle_through(
             continue
         pops += 1
         reached.append(node)
+        node_sig = path_sig[node]
         for neighbor, weight in adjacency[node]:
             nd = d + weight
             if nd >= radius or nd >= dist.get(neighbor, np.inf):
                 continue
             dist[neighbor] = nd
             parent[neighbor] = node
+            path_sig[neighbor] = node_sig ^ signatures.get(_edge_key(node, neighbor), 0)
             heapq.heappush(heap, (nd, neighbor))
 
+    # Only candidates whose tree-path cycle has a nonzero homology signature survive;
+    # everything contractible (the overwhelming majority) is dropped in O(1).
     candidates: list[tuple[float, int, int]] = []
     for a in reached:
         da = dist[a]
+        sig_a = path_sig[a]
         for b, weight in adjacency[a]:
             if b < a or b not in dist:
                 continue
             if parent.get(a) == b or parent.get(b) == a:
                 continue
             total = da + dist[b] + weight
-            if total < bound - 1e-12:
-                candidates.append((total, a, b))
+            if total >= bound - 1e-12:
+                continue
+            if not sig_a ^ path_sig[b] ^ signatures.get(_edge_key(a, b), 0):
+                continue
+            candidates.append((total, a, b))
     candidates.sort()
 
     for total, a, b in candidates:
@@ -399,12 +553,6 @@ def _best_cycle_through(
         cycle = path_a[::-1] + path_b[:-1]
         cycle_set = frozenset(cycle)
         if len(cycle_set) != len(cycle) or len(cycle) < 3:
-            continue
-        if cycle_set in face_set:
-            continue
-        if _is_vertex_link(cycle_set, neighbor_sets):
-            continue
-        if len(cycle) == 4 and _is_edge_diamond(cycle, face_set):
             continue
         cycle_edges = {_edge_key(cycle[i], cycle[(i + 1) % len(cycle)]) for i in range(len(cycle))}
         if not _cycle_separates(all_faces, edge_faces, cycle_edges):
@@ -422,24 +570,6 @@ def _path_to_root(parent: dict[int, int | None], node: int) -> list[int] | None:
         seen.add(node)
         path.append(node)
     return path
-
-
-def _is_edge_diamond(cycle: list[int], face_set: set[frozenset[int]]) -> bool:
-    a, b, c, d = cycle
-    for x, y, p, q in ((a, c, b, d), (b, d, a, c)):
-        if frozenset((x, y, p)) in face_set and frozenset((x, y, q)) in face_set:
-            return True
-    return False
-
-
-def _is_vertex_link(cycle_set: frozenset[int], neighbor_sets: dict[int, set[int]]) -> bool:
-    sample = next(iter(cycle_set))
-    for candidate in neighbor_sets.get(sample, set()):
-        if candidate in cycle_set:
-            continue
-        if cycle_set <= neighbor_sets.get(candidate, set()):
-            return True
-    return False
 
 
 def make_disk(vertices: np.ndarray, faces: np.ndarray, max_handles: int = 4) -> DiskTopology:
@@ -557,10 +687,15 @@ def _rim_from_fan(virtual_faces: list[list[int]], centroid: int) -> list[int]:
 
 
 def _cut_mask(all_faces: np.ndarray, cycle: list[int]) -> np.ndarray:
-    cycle_edges = {_edge_key(cycle[i], cycle[(i + 1) % len(cycle)]) for i in range(len(cycle))}
-    cuts = np.zeros(all_faces.shape, dtype=bool)
-    for face_id, tri in enumerate(all_faces):
-        for i in range(3):
-            if _edge_key(int(tri[i]), int(tri[(i + 1) % 3])) in cycle_edges:
-                cuts[face_id, i] = True
+    faces = np.asarray(all_faces, dtype=np.int64)
+    base = int(faces.max()) + 1
+    cycle_array = np.asarray(cycle, dtype=np.int64)
+    lo = np.minimum(cycle_array, np.roll(cycle_array, -1))
+    hi = np.maximum(cycle_array, np.roll(cycle_array, -1))
+    cycle_codes = lo * base + hi
+    cuts = np.zeros(faces.shape, dtype=bool)
+    for i in range(3):
+        a, b = faces[:, i], faces[:, (i + 1) % 3]
+        codes = np.minimum(a, b) * base + np.maximum(a, b)
+        cuts[:, i] = np.isin(codes, cycle_codes)
     return cuts
