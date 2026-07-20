@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Any
 
 import igl
 import numpy as np
+import scipy.sparse as sp
 import shapely
+from scipy.sparse.csgraph import dijkstra
 from scipy.sparse.linalg import spsolve
 from shapely.geometry import Point, Polygon
 
@@ -28,7 +31,30 @@ class UVCrop:
     handles_cut: int
 
 
-def build_uv_crop(mesh: ObjMesh, original_face_ids: np.ndarray) -> UVCrop:
+# A handle rim needs ~28px of radius to annotate against on a 2600px-wide UV image,
+# i.e. 28/1300 of the map radius. Holes are left alone: they are large enough already.
+PATCH_TARGET_RADIUS = 28.0 / 1300.0
+PATCH_FALLOFF = 2.5
+# Measured ceiling: raising the cap past 30 moves the hardest patches by <1px (noise),
+# because a rim that small stops responding to sigma at all. See PATCH_MIN_PROGRESS.
+PATCH_MAX_MAGNIFICATION = 30.0
+PATCH_MAX_RADIUS_FRACTION = 0.4
+PATCH_PASSES = 4
+# Give up on a pass that improved the worst patch by less than this fraction: the
+# degenerate rims plateau, and further passes only cost solves.
+PATCH_MIN_PROGRESS = 0.02
+# Achieved linear gain grows slower than the sigma gain g, so overshoot when solving for
+# the g that hits the target and let the passes converge (see _solve_patch_gains).
+PATCH_GAIN_EXPONENT = 0.76
+
+
+def build_uv_crop(
+    mesh: ObjMesh,
+    original_face_ids: np.ndarray,
+    patch_target_radius: float = PATCH_TARGET_RADIUS,
+    patch_falloff: float = PATCH_FALLOFF,
+    patch_max_magnification: float = PATCH_MAX_MAGNIFICATION,
+) -> UVCrop:
     local_vertices, local_faces, local_vertex_ids = compact_submesh(mesh, original_face_ids)
     boundary_loop_count = count_boundary_loops(local_faces)
     if boundary_loop_count < 1:
@@ -46,7 +72,18 @@ def build_uv_crop(mesh: ObjMesh, original_face_ids: np.ndarray) -> UVCrop:
     if len(boundary) < 3:
         raise ValueError("Crop boundary is too small for harmonic mapping")
     boundary_uv = igl.map_vertices_to_circle(disk.vertices, boundary.astype(np.int32))
-    uv = igl.harmonic(disk.vertices, combined.astype(np.int64), boundary, boundary_uv, 1)
+    uv, baseline_uv, gains = _solve_patch_gains(
+        disk,
+        combined.astype(np.int64),
+        boundary,
+        boundary_uv,
+        patch_target_radius,
+        patch_falloff,
+        patch_max_magnification,
+    )
+
+    if os.environ.get("TEETH3_UV_DEBUG") and disk.virtual_patches:
+        _print_patch_report(disk, baseline_uv, uv, gains, patch_target_radius, patch_falloff)
 
     source = disk.vertex_source
     real_mask = source >= 0
@@ -68,6 +105,236 @@ def build_uv_crop(mesh: ObjMesh, original_face_ids: np.ndarray) -> UVCrop:
         holes_filled=disk.holes_filled,
         handles_cut=disk.handles_cut,
     )
+
+
+def _patch_fans(virtual_faces: np.ndarray, patches: list[dict[str, Any]]) -> list[np.ndarray]:
+    """Indices into virtual_faces of the fill fan belonging to each patch."""
+    return [np.where((virtual_faces == int(patch["centroid"])).any(axis=1))[0] for patch in patches]
+
+
+def _patch_uv_radii(uv: np.ndarray, virtual_faces: np.ndarray, fans: list[np.ndarray]) -> np.ndarray:
+    """Radius of an area-equivalent disk per patch, as a fraction of the UV map radius.
+
+    The boundary is mapped to the unit circle, so the map radius is 1 and this is directly
+    comparable to a target expressed in pixels / (image width / 2).
+    """
+    areas = _triangle_areas(uv, virtual_faces)
+    return np.asarray([np.sqrt(areas[fan].sum() / np.pi) for fan in fans], dtype=np.float64)
+
+
+def _solve_patch_gains(
+    disk,
+    faces: np.ndarray,
+    boundary: np.ndarray,
+    boundary_uv: np.ndarray,
+    target_radius: float,
+    falloff: float,
+    max_magnification: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Magnify each handle patch just enough to reach `target_radius`, and no more.
+
+    A patch's UV size cannot be predicted from its 3D size -- the same rim lands at wildly
+    different scales depending on the crop -- so the target is chased by measurement: solve,
+    measure, correct the per-patch gain, repeat. Patches already at or above target keep
+    gain 1 and are left untouched, which is what stops the roomy ones from ballooning.
+    """
+    patches = disk.virtual_patches
+    baseline = _weighted_harmonic(disk.vertices, faces, boundary, boundary_uv, None)
+    if not patches or target_radius <= 0.0:
+        return baseline, baseline, np.ones(len(patches))
+
+    virtual = disk.virtual_faces.astype(np.int64)
+    fans = _patch_fans(virtual, patches)
+    # Holes are already large enough to annotate on; only handle cuts get magnified.
+    eligible = np.asarray([patch["kind"] == "handle" for patch in patches])
+    distances = _patch_distance_fields(disk.vertices, faces, patches)
+
+    centre = disk.vertices.mean(axis=0)
+    max_radius = PATCH_MAX_RADIUS_FRACTION * float(np.linalg.norm(disk.vertices - centre, axis=1).max())
+
+    uv = baseline
+    gains = np.ones(len(patches))
+    best_uv, best_gains, best_error = baseline, gains, np.inf
+    previous_radii: np.ndarray | None = None
+    for _ in range(PATCH_PASSES):
+        radii = _patch_uv_radii(uv, virtual, fans)
+        shortfall = np.where(radii > 0.0, target_radius / np.maximum(radii, 1e-12), 1.0)
+        # Only ever grow a patch: overshooting one is harmless, shrinking one is not.
+        needed = np.where(eligible, np.maximum(shortfall, 1.0) ** (1.0 / PATCH_GAIN_EXPONENT), 1.0)
+
+        # Patches compete for the same UV budget, so the passes can oscillate rather than
+        # converge; keep the assignment that left the fewest patches short of target.
+        error = float(np.sum(np.maximum(target_radius - radii[eligible], 0.0) ** 2)) if eligible.any() else 0.0
+        if error < best_error:
+            best_uv, best_gains, best_error = uv, gains, error
+        if np.all(needed <= 1.01):
+            break
+
+        # Stop once no patch that is still short of target is responding any more. Keyed
+        # on the best improvement, not the worst patch: a degenerate rim plateaus early
+        # and would otherwise cut the passes short for its healthier neighbours.
+        short = eligible & (radii < target_radius)
+        if previous_radii is not None and short.any():
+            progress = (radii[short] - previous_radii[short]) / np.maximum(previous_radii[short], 1e-12)
+            if progress.max() < PATCH_MIN_PROGRESS:
+                break
+        previous_radii = radii
+
+        gains = np.clip(gains * needed, 1.0, max_magnification)
+        stiffness = _patch_stiffness(faces, distances, gains, falloff, max_radius)
+        uv = _weighted_harmonic(disk.vertices, faces, boundary, boundary_uv, stiffness)
+
+    radii = _patch_uv_radii(uv, virtual, fans)
+    error = float(np.sum(np.maximum(target_radius - radii[eligible], 0.0) ** 2)) if eligible.any() else 0.0
+    if error < best_error:
+        best_uv, best_gains = uv, gains
+    return best_uv, baseline, best_gains
+
+
+def _triangle_areas(points: np.ndarray, faces: np.ndarray) -> np.ndarray:
+    a, b, c = points[faces[:, 0]], points[faces[:, 1]], points[faces[:, 2]]
+    u, v = b - a, c - a
+    if points.shape[1] == 2:
+        return 0.5 * np.abs(u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0])
+    return 0.5 * np.linalg.norm(np.cross(u, v), axis=1)
+
+
+DEBUG_IMAGE_SIZE = 2600.0
+
+
+def _print_patch_report(disk, baseline_uv, final_uv, gains, target_radius, falloff) -> None:
+    """Per-patch UV real estate, before and after magnification (TEETH3_UV_DEBUG=1).
+
+    Sizes are reported as pixel radii on a DEBUG_IMAGE_SIZE-wide render of the UV map,
+    since that is the unit the target is specified in.
+    """
+    virtual = disk.virtual_faces.astype(np.int64)
+    patches = disk.virtual_patches
+    fans = _patch_fans(virtual, patches)
+    scale = DEBUG_IMAGE_SIZE / 2.0
+
+    base_radii = _patch_uv_radii(baseline_uv, virtual, fans) * scale
+    final_radii = _patch_uv_radii(final_uv, virtual, fans) * scale
+    mesh_areas = _triangle_areas(disk.vertices, virtual)
+    target_px = target_radius * scale
+
+    print(
+        f"[uv] patch report  target={target_px:.0f}px radius on {DEBUG_IMAGE_SIZE:.0f}px"
+        f"  falloff={falloff}  patches={len(patches)}"
+    )
+    print(f"[uv] {'kind':>7} {'rim':>5} {'3d area':>9} {'radius px':>20} {'gain':>7} {'sigma g':>8} {'hit':>4}")
+    for i, patch in enumerate(patches):
+        gain = final_radii[i] / base_radii[i] if base_radii[i] > 0 else 0.0
+        wanted = patch["kind"] == "handle"
+        hit = "-" if not wanted else ("ok" if final_radii[i] >= 0.95 * target_px else "LOW")
+        print(
+            f"[uv] {patch['kind']:>7} {len(patch['rim']):>5} {mesh_areas[fans[i]].sum():>8.3f}m"
+            f" {base_radii[i]:>8.1f} ->{final_radii[i]:>8.1f} {gain:>6.2f}x {gains[i]:>8.1f} {hit:>4}"
+        )
+
+
+def _patch_distance_fields(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    patches: list[dict[str, Any]],
+) -> list[tuple[np.ndarray, float]]:
+    """Per patch: geodesic distance from its rim, and the rim's own radius.
+
+    Computed once and reused across passes -- only the gains change between solves.
+    """
+    edges = np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]])
+    lengths = np.linalg.norm(vertices[edges[:, 0]] - vertices[edges[:, 1]], axis=1)
+    count = len(vertices)
+    graph = sp.coo_matrix((lengths, (edges[:, 0], edges[:, 1])), shape=(count, count)).tocsr()
+
+    fields = []
+    for patch in patches:
+        rim = np.asarray([int(v) for v in patch["rim"]], dtype=np.int64)
+        if not len(rim):
+            fields.append((np.full(count, np.inf), 0.0))
+            continue
+        radius = float(np.linalg.norm(vertices[rim] - vertices[rim].mean(axis=0), axis=1).max())
+        fields.append((dijkstra(graph, directed=False, indices=rim, min_only=True), radius))
+    return fields
+
+
+def _patch_stiffness(
+    faces: np.ndarray,
+    distances: list[tuple[np.ndarray, float]],
+    gains: np.ndarray,
+    falloff: float,
+    max_radius: float = np.inf,
+) -> np.ndarray | None:
+    """Per-face conformal factor giving each patch its own magnification.
+
+    Dirichlet energy weighted by sigma means low sigma = soft = stretches out in UV, so
+    each patch's neighbourhood gets sigma = 1 / gain**2 with a smoothstep ramp back to 1
+    over `falloff` rim radii. Overlapping neighbourhoods take the minimum, so the more
+    aggressive patch wins where two are close. Returns None if nothing needs magnifying.
+    """
+    if falloff <= 0.0 or not len(gains) or np.all(gains <= 1.0):
+        return None
+
+    sigma = None
+    for (distance, rim_radius), gain in zip(distances, gains):
+        if gain <= 1.0 or rim_radius <= 0.0:
+            continue
+        # The influence radius has to scale with the gain: a patch can at most take over
+        # the soft region around it, so a fixed radius caps the gain at roughly `falloff`
+        # no matter how small sigma gets. Measured: gain saturated at 2.5x with falloff
+        # 2.5 even at sigma g=80, and rose to ~13x once the radius grew with it.
+        # Capped, though: a radius spanning the whole crop makes sigma nearly uniform,
+        # which has no effect at all and swamps the other patches' fields.
+        radius = min(falloff * rim_radius * gain, max_radius)
+        t = np.clip(np.nan_to_num(distance, nan=radius, posinf=radius) / radius, 0.0, 1.0)
+        ramp = t * t * (3.0 - 2.0 * t)
+        floor = 1.0 / (gain * gain)
+        patch_sigma = floor + (1.0 - floor) * ramp
+        sigma = patch_sigma if sigma is None else np.minimum(sigma, patch_sigma)
+
+    return None if sigma is None else sigma[faces].mean(axis=1)
+
+
+def _weighted_harmonic(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    boundary: np.ndarray,
+    boundary_uv: np.ndarray,
+    stiffness: np.ndarray | None,
+) -> np.ndarray:
+    """Harmonic map to the disk, optionally with a per-face conformal factor.
+
+    Scaling positive cotan weights keeps Tutte's injectivity guarantee intact (convex
+    boundary, positive weights), so magnification introduces no new triangle flips.
+    """
+    if stiffness is None:
+        return igl.harmonic(vertices, faces, boundary, boundary_uv, 1)
+
+    cotangents = igl.cotmatrix_entries(vertices, faces) * stiffness[:, None]
+    i = np.concatenate([faces[:, 1], faces[:, 2], faces[:, 0]])
+    j = np.concatenate([faces[:, 2], faces[:, 0], faces[:, 1]])
+    w = 0.5 * np.concatenate([cotangents[:, 0], cotangents[:, 1], cotangents[:, 2]])
+    count = len(vertices)
+    laplacian = sp.coo_matrix(
+        (
+            np.concatenate([w, w, -w, -w]),
+            (np.concatenate([i, j, i, j]), np.concatenate([j, i, i, j])),
+        ),
+        shape=(count, count),
+    ).tocsr()
+
+    interior = np.setdiff1d(np.arange(count), boundary)
+    if not len(interior):
+        uv = np.zeros((count, 2), dtype=np.float64)
+        uv[boundary] = boundary_uv
+        return uv
+
+    rhs = -laplacian[interior][:, boundary] @ np.asarray(boundary_uv, dtype=np.float64)
+    solution = spsolve(laplacian[interior][:, interior].tocsc(), rhs)
+    uv = np.zeros((count, 2), dtype=np.float64)
+    uv[boundary] = boundary_uv
+    uv[interior] = np.asarray(solution, dtype=np.float64).reshape(len(interior), 2)
+    return uv
 
 
 def _smoothed_mean_curvature(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:

@@ -13,7 +13,7 @@ single-threaded CPython 3.13.
 | Stage | Before | After |
 | --- | --- | --- |
 | `build_uv_crop`, disk crop (55k faces) | 1.25 s | **0.45 s** |
-| `build_uv_crop`, handle crop (67k faces, genus 1) | 6.4 s | **1.9 s** |
+| `build_uv_crop`, handle crop (67k faces, genus 1) | 6.4 s | **1.9 s** (3.0 s since patch magnification, see below) |
 | Endpoint serialization of the 12 MB uv-crop response | 1.6 s | 0.3 s |
 | `POST /uv-crop` end-to-end (disk / handle) | ~3 s / ~8 s | 1.0 s / 2.7 s |
 | One-time `mesh.face_adjacency_pairs` (was `adjacency`) | 2.25 s | 0.13 s |
@@ -22,6 +22,15 @@ Three independent cost centers added up: the non-separating-cycle search
 (handle crops only), FastAPI serialization, and `igl.principal_curvature`.
 Notably **not** slow: `igl.harmonic` (0.08 s) — the actual UV solve was never
 the problem, so no library needed replacing.
+
+**Since 2026-07-20**, handle crops also run the patch-magnification passes
+(README → "Handle patch magnification"): the UV map is solved repeatedly until
+each handle patch reaches a minimum on-screen size, costing up to
+`PATCH_PASSES` extra solves and taking the handle case from ~2.0 s to ~3.0 s.
+Disk crops are untouched (0.45 s, bit-identical output). Because the UV solve
+was cheap to begin with, this was an acceptable trade for annotatable patches —
+but it does mean the solve is no longer free, so `PATCH_PASSES` and the early
+stop (`PATCH_MIN_PROGRESS`) are the knobs if handle crops ever feel slow.
 
 ## How to measure
 
