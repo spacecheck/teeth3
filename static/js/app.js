@@ -2,6 +2,7 @@ import * as THREE from '../vendor/three.module.js';
 import { TrackballControls } from '../vendor/TrackballControls.js';
 import { MTLLoader } from '../vendor/MTLLoader.js';
 import { OBJLoader } from '../vendor/OBJLoader.js';
+import { CropView } from './cropview.js';
 
 const els = {
   host: document.querySelector('#canvasHost'),
@@ -12,6 +13,8 @@ const els = {
   radiusValue: document.querySelector('#radiusValue'),
   flipViewButton: document.querySelector('#flipViewButton'),
   resetViewButton: document.querySelector('#resetViewButton'),
+  scanViewButton: document.querySelector('#scanViewButton'),
+  cropViewButton: document.querySelector('#cropViewButton'),
   cropStatus: document.querySelector('#cropStatus'),
   textureButton: document.querySelector('#textureButton'),
   curvatureButton: document.querySelector('#curvatureButton'),
@@ -67,6 +70,9 @@ const state = {
   uvPanning: null,
   previewDebounce: null,
   renderFrame: null,
+  viewMode: 'scan',
+  scanCamera: null,
+  uvFromMesh: null,
 };
 
 const scene = new THREE.Scene();
@@ -127,6 +133,8 @@ const cropRimGroup = new THREE.Group();
 cropRimGroup.renderOrder = 35;
 scene.add(cropRimGroup);
 
+const cropView = new CropView(scene, renderer);
+
 init();
 
 async function init() {
@@ -146,6 +154,8 @@ function bindUi() {
   });
   els.flipViewButton.addEventListener('click', () => resetView(true));
   els.resetViewButton.addEventListener('click', () => resetView(false));
+  els.scanViewButton.addEventListener('click', () => setViewMode('scan'));
+  els.cropViewButton.addEventListener('click', () => setViewMode('crop'));
   els.textureButton.addEventListener('click', () => setUvMode('texture'));
   els.curvatureButton.addEventListener('click', () => setUvMode('curvature'));
   els.undoButton.addEventListener('click', undoPolygon);
@@ -156,6 +166,14 @@ function bindUi() {
   renderer.domElement.addEventListener('pointerdown', onPointerDown3d);
   renderer.domElement.addEventListener('wheel', onWheel3d, { passive: false, capture: true });
   renderer.domElement.addEventListener('contextmenu', (event) => event.preventDefault());
+  renderer.domElement.addEventListener('pointerleave', () => {
+    if (state.viewMode !== 'crop') return;
+    state.uvFromMesh = null;
+    cropView.hideMarker();
+    els.faceStatus.textContent = '';
+    drawUv();
+    requestRender();
+  });
   els.uvCanvas.addEventListener('wheel', onUvWheel, { passive: false });
   els.uvCanvas.addEventListener('pointerdown', onUvPointerDown);
   els.uvCanvas.addEventListener('pointermove', onUvPointerMove);
@@ -168,6 +186,8 @@ function bindUi() {
     state.hoverSegment = null;
     state.hoverReference = null;
     state.draggingReference = null;
+    cropView.hideMarker();
+    requestRender();
     drawUv();
   });
   els.uvCanvas.addEventListener('contextmenu', (event) => event.preventDefault());
@@ -269,6 +289,7 @@ async function loadMesh(caseInfo) {
 
 function resetView(flip) {
   if (!state.meshMeta) return;
+  if (state.viewMode === 'crop') setViewMode('scan');
   resize();
   const center = new THREE.Vector3(...state.meshMeta.center);
   const radius = Math.max(state.meshMeta.radius, 1);
@@ -288,7 +309,126 @@ function resetView(flip) {
   requestRender();
 }
 
+/** Swap between the whole scan (where crops are picked) and the current crop on its own.
+ *  Both live in the same coordinate frame, so this is a visibility + camera change. */
+function setViewMode(mode) {
+  const target = mode === 'crop' && state.currentCrop ? 'crop' : 'scan';
+  if (target === state.viewMode) {
+    if (target === 'crop') frameCrop();
+    updateViewModeControls();
+    return;
+  }
+  // Set first: restoreCamera can fall back to resetView, which re-enters here.
+  state.viewMode = target;
+  if (target === 'crop') {
+    state.scanCamera = captureCamera();
+    if (state.meshObject) state.meshObject.visible = false;
+    cropView.setVisible(true);
+    frameCrop();
+    setStatus('Crop view. Hover the UV map to find the matching spot here, or press V for the full scan.');
+  } else {
+    cropView.setVisible(false);
+    if (state.meshObject) state.meshObject.visible = true;
+    restoreCamera(state.scanCamera);
+    setStatus('Full scan. Hover a tooth, use the mouse wheel to size the crop, then click to generate UV.');
+  }
+  state.hoverHit = null;
+  state.uvFromMesh = null;
+  cropDisk.visible = false;
+  cropOutline.visible = false;
+  els.faceStatus.textContent = '';
+  updateViewModeControls();
+  drawUv();
+  requestRender();
+}
+
+function updateViewModeControls() {
+  els.cropViewButton.disabled = !state.currentCrop;
+  els.scanViewButton.classList.toggle('active', state.viewMode === 'scan');
+  els.cropViewButton.classList.toggle('active', state.viewMode === 'crop');
+}
+
+function frameCrop() {
+  if (!state.currentCrop) return;
+  resize();
+  // Look at the crop from where the annotator was looking when they clicked it.
+  const request = state.cropRequest;
+  const direction = request ? new THREE.Vector3(...request.view_direction).normalize() : camera.getWorldDirection(new THREE.Vector3());
+  const radius = Math.max(cropView.radius, 1e-3);
+  const distance = (radius / Math.sin(THREE.MathUtils.degToRad(camera.fov) / 2)) * 1.25;
+  camera.near = Math.max(0.001, radius / 500);
+  camera.far = distance + radius * 12;
+  camera.position.copy(cropView.center).addScaledVector(direction, -distance);
+  camera.updateProjectionMatrix();
+  controls.target.copy(cropView.center);
+  controls.minDistance = radius * 0.05;
+  controls.maxDistance = radius * 20;
+  controls.update();
+  requestRender();
+}
+
+function captureCamera() {
+  return {
+    position: camera.position.clone(),
+    up: camera.up.clone(),
+    target: controls.target.clone(),
+    near: camera.near,
+    far: camera.far,
+    minDistance: controls.minDistance,
+    maxDistance: controls.maxDistance,
+  };
+}
+
+function restoreCamera(saved) {
+  if (!saved) {
+    resetView(false);
+    return;
+  }
+  camera.position.copy(saved.position);
+  camera.up.copy(saved.up);
+  camera.near = saved.near;
+  camera.far = saved.far;
+  camera.updateProjectionMatrix();
+  controls.target.copy(saved.target);
+  controls.minDistance = saved.minDistance;
+  controls.maxDistance = saved.maxDistance;
+  controls.update();
+  requestRender();
+}
+
+/** UV cursor -> ring on the crop surface. */
+function markCropFromUv(uvPoint) {
+  if (state.viewMode !== 'crop') return;
+  const hit = uvPoint ? cropView.locateUv(uvPoint) : null;
+  cropView.showMarker(hit);
+  els.faceStatus.textContent = correspondenceLabel(hit);
+  requestRender();
+}
+
+/** Crop surface under the pointer -> crosshair on the UV map. */
+function markUvFromMesh(event) {
+  const rect = renderer.domElement.getBoundingClientRect();
+  state.pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+  state.pointer.y = -(((event.clientY - rect.top) / rect.height) * 2 - 1);
+  state.raycaster.setFromCamera(state.pointer, camera);
+  const hit = cropView.raycast(state.raycaster);
+  state.uvFromMesh = hit ? hit.uv : null;
+  cropView.showMarker(hit);
+  els.faceStatus.textContent = correspondenceLabel(hit);
+  drawUv();
+  requestRender();
+}
+
+function correspondenceLabel(hit) {
+  if (!hit) return '';
+  return hit.virtual ? 'virtual fill patch (not real surface)' : `face ${hit.originalFace.toLocaleString()}`;
+}
+
 function onPointerMove3d(event) {
+  if (state.viewMode === 'crop') {
+    markUvFromMesh(event);
+    return;
+  }
   const hit = pick(event);
   state.hoverHit = hit;
   if (!hit) {
@@ -305,6 +445,7 @@ function onPointerMove3d(event) {
 }
 
 function onPointerDown3d(event) {
+  if (state.viewMode === 'crop') return;
   if (event.button !== 0 || !state.hoverHit) return;
   event.preventDefault();
   state.cropRequest = makeCropRequest(state.hoverHit);
@@ -314,6 +455,10 @@ function onPointerDown3d(event) {
 function onWheel3d(event) {
   event.preventDefault();
   event.stopImmediatePropagation();
+  if (state.viewMode === 'crop') {
+    dollyCamera(event.deltaY);
+    return;
+  }
   if (!state.hoverHit) {
     dollyCamera(event.deltaY);
     els.cropStatus.textContent = 'Scrolled empty viewport: moved camera. Scroll over the scan to resize crop.';
@@ -464,6 +609,8 @@ async function generateUvCrop(requestOverride = null) {
     els.cropStatus.textContent = `${crop.face_count.toLocaleString()} crop faces, ${crop.boundary_loop_count} boundary loop${crop.boundary_loop_count === 1 ? '' : 's'}.${repairText}`;
     els.uvStatus.textContent = `${crop.face_count.toLocaleString()} crop faces.${repairText}`;
     renderCropRims3d();
+    cropView.setCrop(crop, state.textureImages);
+    setViewMode('crop');
     drawUv();
     updatePolygonControls();
     window.setTimeout(warmUvBackgrounds, 0);
@@ -540,6 +687,30 @@ function drawUv() {
   drawNeighborBoundaries(ctx);
   drawPolygon(ctx);
   drawNeighborBoundaryHandles(ctx);
+  drawMeshCorrespondence(ctx);
+}
+
+/** Mirror of the 3D marker: where the point hovered on the crop mesh lands in UV. */
+function drawMeshCorrespondence(ctx) {
+  if (!state.uvFromMesh) return;
+  const [x, y] = uvToCanvas(state.uvFromMesh);
+  ctx.save();
+  ctx.strokeStyle = '#4fc3b1';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(x, y, 9, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(x - 15, y);
+  ctx.lineTo(x - 4, y);
+  ctx.moveTo(x + 4, y);
+  ctx.lineTo(x + 15, y);
+  ctx.moveTo(x, y - 15);
+  ctx.lineTo(x, y - 4);
+  ctx.moveTo(x, y + 4);
+  ctx.lineTo(x, y + 15);
+  ctx.stroke();
+  ctx.restore();
 }
 
 function drawUvBackground(ctx, rect, dpr) {
@@ -1041,6 +1212,7 @@ function onUvPointerMove(event) {
   }
   const p = pointerCanvasPoint(event, els.uvCanvas);
   state.hoverUv = canvasToUv(p.x, p.y);
+  markCropFromUv(state.hoverUv);
   if (state.draggingVertex !== null) {
     if (state.pendingCloseStart && Math.hypot(p.x - state.pendingCloseStart.x, p.y - state.pendingCloseStart.y) > 4) {
       state.pendingCloseStart = null;
@@ -1428,6 +1600,7 @@ async function saveCurrentInstance() {
   updatePolygonControls();
   els.uvStatus.textContent = `Saved instance locally with ${instance.surface_labels.length.toLocaleString()} labeled triangles.`;
   els.saveAllButton.disabled = false;
+  setViewMode('scan');
 }
 
 function applySharedBoundaryUpdates(projectedBoundary) {
@@ -1703,6 +1876,10 @@ function onKeyDown(event) {
     event.preventDefault();
     setUvMode(state.uvMode === 'texture' ? 'curvature' : 'texture');
   }
+  if (event.key.toLowerCase() === 'v' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+    event.preventDefault();
+    setViewMode(state.viewMode === 'crop' ? 'scan' : 'crop');
+  }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') {
     event.preventDefault();
     undoPolygon();
@@ -1726,6 +1903,11 @@ function clearScene() {
   }
   boundaryGroup.clear();
   cropRimGroup.clear();
+  cropView.clear();
+  cropView.setVisible(false);
+  state.viewMode = 'scan';
+  state.scanCamera = null;
+  state.uvFromMesh = null;
   state.meshObject = null;
   state.meshes = [];
   state.faceRecords = [];
@@ -1745,6 +1927,7 @@ function clearScene() {
   state.uvCurvatureColors = null;
   cropDisk.visible = false;
   cropOutline.visible = false;
+  updateViewModeControls();
 }
 
 function resize() {

@@ -140,6 +140,10 @@ input[type="range"] {
   color: var(--muted);
 }
 
+.segmented.spaced {
+  margin-top: 8px;
+}
+
 .meta {
   margin-top: 8px;
   color: var(--muted);
