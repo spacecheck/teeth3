@@ -18,6 +18,12 @@ const MARKER_VIRTUAL = 0xe8845c;
 const MARKER_SCALE = 0.026;
 const MARKER_RING_INNER = 0.84;
 const MARKER_DOT = 0.13;
+// A polygon edge is straight in UV but curves over the surface, so edges are walked in
+// UV steps and lifted sample by sample. The UV map is the unit disk, so the step is an
+// absolute size; the cap bounds the cost of a polygon with a very long perimeter.
+const POLYGON_COLOR = 0x4fc3b1;
+const POLYGON_UV_STEP = 0.005;
+const POLYGON_MAX_SAMPLES = 900;
 
 export class CropView {
   constructor(scene, renderer) {
@@ -31,6 +37,8 @@ export class CropView {
     this.textures = new Map();
     this.center = new THREE.Vector3();
     this.radius = 1;
+    this.polygonGroup = new THREE.Group();
+    this.group.add(this.polygonGroup);
     this.marker = makeMarker();
     this.marker.visible = false;
     this.group.add(this.marker);
@@ -98,6 +106,7 @@ export class CropView {
   }
 
   clear() {
+    this.clearPolygon();
     if (this.mesh) {
       this.group.remove(this.mesh);
       this.mesh.geometry.dispose();
@@ -110,6 +119,86 @@ export class CropView {
     this.crop = null;
     this.locator = null;
     this.hideMarker();
+  }
+
+  /** The polygon being drawn in UV, laid onto the surface it will be projected to. */
+  setPolygon(points, closed) {
+    this.clearPolygon();
+    if (!this.locator || !points || points.length < 2) return;
+    for (const run of this.liftPath(points, closed)) this.addPolygonRun(run);
+  }
+
+  /** Sampled 3D positions along the polygon, split into runs wherever the path leaves
+   *  the mapped region -- joining across a gap would draw a line that is not on the
+   *  surface at all. */
+  liftPath(points, closed) {
+    const count = points.length;
+    const limit = closed ? count : count - 1;
+    let perimeter = 0;
+    for (let i = 0; i < limit; i += 1) perimeter += uvDistance(points[i], points[(i + 1) % count]);
+    const step = Math.max(POLYGON_UV_STEP, perimeter / POLYGON_MAX_SAMPLES);
+    const lift = this.radius * 0.004;
+
+    const runs = [];
+    let run = [];
+    const sample = (u, v) => {
+      const hit = this.locateUv([u, v]);
+      if (!hit) {
+        if (run.length >= 6) runs.push(run);
+        run = [];
+        return;
+      }
+      run.push(
+        hit.position.x + hit.normal.x * lift,
+        hit.position.y + hit.normal.y * lift,
+        hit.position.z + hit.normal.z * lift
+      );
+    };
+
+    for (let i = 0; i < limit; i += 1) {
+      const a = points[i];
+      const b = points[(i + 1) % count];
+      const steps = Math.max(1, Math.ceil(uvDistance(a, b) / step));
+      for (let k = 0; k < steps; k += 1) {
+        const t = k / steps;
+        sample(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t);
+      }
+    }
+    const last = closed ? points[0] : points[count - 1];
+    sample(last[0], last[1]);
+    if (run.length >= 6) runs.push(run);
+    return runs;
+  }
+
+  addPolygonRun(run) {
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(run), 3));
+    // Same two-pass treatment as the marker: solid where the line is really in view,
+    // faint where the tooth is in front of it.
+    for (const layer of [{ depthTest: false, opacity: 0.35, order: 50 }, { depthTest: true, opacity: 1, order: 51 }]) {
+      const line = new THREE.Line(
+        geometry,
+        new THREE.LineBasicMaterial({
+          color: POLYGON_COLOR,
+          transparent: true,
+          opacity: layer.opacity,
+          depthTest: layer.depthTest,
+          depthWrite: false,
+        })
+      );
+      line.renderOrder = layer.order;
+      this.polygonGroup.add(line);
+    }
+  }
+
+  clearPolygon() {
+    const geometries = new Set();
+    for (const line of this.polygonGroup.children) {
+      geometries.add(line.geometry);
+      line.material.dispose();
+    }
+    for (const geometry of geometries) geometry.dispose();
+    this.polygonGroup.clear();
   }
 
   /** UV point -> the exact spot on the crop surface it came from. */
@@ -234,6 +323,10 @@ function markerLayer(shapes, { opacity, depthTest, order }) {
 
 function vector(point) {
   return new THREE.Vector3(point[0], point[1], point[2]);
+}
+
+function uvDistance(a, b) {
+  return Math.hypot(b[0] - a[0], b[1] - a[1]);
 }
 
 /**

@@ -73,6 +73,7 @@ const state = {
   viewMode: 'scan',
   scanCamera: null,
   uvFromMesh: null,
+  polygon3dKey: null,
 };
 
 const scene = new THREE.Scene();
@@ -610,6 +611,7 @@ async function generateUvCrop(requestOverride = null) {
     els.uvStatus.textContent = `${crop.face_count.toLocaleString()} crop faces.${repairText}`;
     renderCropRims3d();
     cropView.setCrop(crop, state.textureImages);
+    state.polygon3dKey = null; // new locator: whatever was drawn has to be lifted again
     setViewMode('crop');
     drawUv();
     updatePolygonControls();
@@ -1869,6 +1871,17 @@ function updatePolygonControls() {
   els.undoButton.disabled = !state.polygonHistory.length;
   els.clearButton.disabled = !state.polygon.length && !hasSharedBoundaryChangedFromBaseline();
   els.saveInstanceButton.disabled = !state.currentCrop || state.polygon.length < 3 || !state.polygonClosed;
+  updateCropPolygon3d();
+}
+
+/** Lay the polygon being drawn onto the 3D crop. Rebuilding walks every edge, so it is
+ *  skipped unless the polygon actually moved -- this runs on each drag step. */
+function updateCropPolygon3d() {
+  const key = `${state.polygonClosed}|${state.polygon.map((p) => `${p[0].toFixed(5)},${p[1].toFixed(5)}`).join(';')}`;
+  if (key === state.polygon3dKey) return;
+  state.polygon3dKey = key;
+  cropView.setPolygon(state.polygon, state.polygonClosed);
+  requestRender();
 }
 
 function onKeyDown(event) {
