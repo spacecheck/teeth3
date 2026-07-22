@@ -3,13 +3,13 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Tooth UV Segmentation Prototype</title>
+    <title>Tooth Segmentation Prototype</title>
     <link rel="stylesheet" href="/static/css/style.css" />
   </head>
   <body>
     <main class="app">
       <aside class="panel">
-        <div class="brand">Tooth UV Prototype</div>
+        <div class="brand">Tooth Prototype</div>
 
         <label class="field">
           <span>Case</span>
@@ -32,21 +32,25 @@
             <button id="scanViewButton" class="active" type="button">Full scan</button>
             <button id="cropViewButton" type="button" disabled>Crop only</button>
           </div>
-          <div class="meta" id="cropStatus">Click a tooth to select a rough crop.</div>
+          <div class="meta" id="cropStatus">Click a tooth to crop it.</div>
         </section>
 
         <section class="section">
-          <div class="section-title">UV Polygon</div>
+          <div class="section-title">Draw</div>
           <div class="segmented">
+            <button id="drawToolButton" class="active" type="button">Draw (D)</button>
+            <button id="pickToolButton" type="button">Pick (P)</button>
+          </div>
+          <div class="segmented spaced">
             <button id="textureButton" class="active" type="button">Texture</button>
             <button id="curvatureButton" type="button">Curvature</button>
           </div>
           <div class="button-row">
-            <button id="undoButton" type="button">Undo</button>
+            <button id="undoButton" type="button">Undo point</button>
             <button id="clearButton" type="button">Clear</button>
           </div>
           <button id="saveInstanceButton" class="primary wide" type="button" disabled>Save instance</button>
-          <div class="meta" id="uvStatus">Generate a crop to annotate in UV space.</div>
+          <div class="meta" id="drawStatus">Crop a tooth, then click along its outline.</div>
         </section>
 
         <section class="section">
@@ -64,9 +68,6 @@
             <span id="toolStatus">Loading...</span>
             <span id="faceStatus"></span>
           </div>
-        </div>
-        <div class="uv-panel">
-          <canvas id="uvCanvas"></canvas>
         </div>
       </section>
     </main>

@@ -1,7 +1,7 @@
 [project]
 name = "teeth3-prototype"
 version = "0.1.0"
-description = "UV-space tooth instance segmentation prototype"
+description = "Tooth instance segmentation prototype, annotated by drawing on the 3D mesh"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

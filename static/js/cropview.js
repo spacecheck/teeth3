@@ -1,29 +1,34 @@
 import * as THREE from '../vendor/three.module.js';
+import { SurfaceIndex, StrokeTracer, runPositions } from './surface.js';
 
 // The crop mesh sits in the same coordinate frame as the full scan (compact_submesh
 // keeps original vertex positions), so it can be swapped in at identity transform and
-// lines up exactly with the instance boundaries and rims already in the scene.
+// lines up exactly with the instance outlines already in the scene.
 //
-// It is always textured: curvature is a reading aid for the flattened map, and the
-// mesh is what you cross-check it against, so it keeps the colours of the real scan.
+// Everything the annotator does happens here: the curves are drawn on this mesh, and the
+// regions they cut it into are shown by tinting it.
 
 const UNTEXTURED = 0xd8d8d2;
-const HANDLE_FILL = 0xe8845c;
-const HOLE_FILL = 0x8a93a8;
+const STROKE_COLOR = 0x4fc3b1;
+const PENDING_COLOR = 0x5a9dff;
+const NEIGHBOR_COLOR = 0xf0a05c;
+const ANCHOR_COLOR = 0xf3f5ee;
+const ANCHOR_TARGET_COLOR = 0xf0c95a;
+const SNAP_TARGET_COLOR = 0xf0a05c;
+// Anchor dot diameter as a fraction of the crop's bounding radius, and the larger one
+// used for the start point when clicking it would close the loop.
+const ANCHOR_SIZE = 0.013;
+const ANCHOR_TARGET_SIZE = 0.03;
+const REGION_TINT = 0x4fc3b1;
 const MARKER_ACCENT = 0x4fc3b1;
-const MARKER_VIRTUAL = 0xe8845c;
 // Marker size as a fraction of the crop's bounding radius, then the ring band and centre
-// dot as fractions of that. Both marker layers share these, so the only thing separating
-// a visible spot from a hidden one is how solid it looks.
+// dot as fractions of that.
 const MARKER_SCALE = 0.026;
 const MARKER_RING_INNER = 0.84;
 const MARKER_DOT = 0.13;
-// A polygon edge is straight in UV but curves over the surface, so edges are walked in
-// UV steps and lifted sample by sample. The UV map is the unit disk, so the step is an
-// absolute size; the cap bounds the cost of a polygon with a very long perimeter.
-const POLYGON_COLOR = 0x4fc3b1;
-const POLYGON_UV_STEP = 0.005;
-const POLYGON_MAX_SAMPLES = 900;
+// Lift, in bounding radii, that keeps a drawn curve from z-fighting the surface it lies
+// on without visibly floating above it.
+const STROKE_LIFT = 0.0025;
 
 export class CropView {
   constructor(scene, renderer) {
@@ -33,12 +38,17 @@ export class CropView {
     scene.add(this.group);
     this.mesh = null;
     this.crop = null;
-    this.locator = null;
+    this.index = null;
     this.textures = new Map();
     this.center = new THREE.Vector3();
     this.radius = 1;
-    this.polygonGroup = new THREE.Group();
-    this.group.add(this.polygonGroup);
+    this.shading = 'texture';
+    this.regions = null;
+    this.highlight = null;
+    this.strokeGroup = new THREE.Group();
+    this.group.add(this.strokeGroup);
+    this.anchorGroup = new THREE.Group();
+    this.group.add(this.anchorGroup);
     this.marker = makeMarker();
     this.marker.visible = false;
     this.group.add(this.marker);
@@ -50,37 +60,33 @@ export class CropView {
     const built = buildCropGeometry(crop);
     this.triIndices = built.triIndices;
     this.triLocalFace = built.triLocalFace;
+    this.faceTriangle = built.faceTriangle;
     this.vertexNormals = built.vertexNormals;
     this.materials = built.groups.map((group) => this.materialFor(group, images));
     this.mesh = new THREE.Mesh(built.geometry, this.materials);
     this.group.add(this.mesh);
-    this.locator = new UvLocator(crop.uv, built.triIndices);
+    this.index = new SurfaceIndex(crop.local_vertices, crop.local_faces);
 
     built.geometry.computeBoundingSphere();
     this.center.copy(built.geometry.boundingSphere.center);
     this.radius = Math.max(built.geometry.boundingSphere.radius, 1e-3);
     this.marker.scale.setScalar(this.radius * MARKER_SCALE);
+    this.applyColors();
   }
 
   materialFor(group, images) {
-    if (group.kind === 'virtual') {
-      return new THREE.MeshStandardMaterial({
-        color: group.patchKind === 'handle' ? HANDLE_FILL : HOLE_FILL,
-        roughness: 0.9,
-        metalness: 0,
-        transparent: true,
-        opacity: 0.55,
-        side: THREE.DoubleSide,
-      });
-    }
     const map = this.textureFor(group.material, images);
-    return new THREE.MeshStandardMaterial({
+    const material = new THREE.MeshStandardMaterial({
       map,
       color: map ? 0xffffff : UNTEXTURED,
       roughness: 0.78,
       metalness: 0.02,
+      vertexColors: true,
       side: THREE.DoubleSide,
     });
+    // Kept so curvature shading can drop the texture and put it back unchanged.
+    material.userData.map = map;
+    return material;
   }
 
   textureFor(name, images) {
@@ -106,7 +112,7 @@ export class CropView {
   }
 
   clear() {
-    this.clearPolygon();
+    this.clearStrokes();
     if (this.mesh) {
       this.group.remove(this.mesh);
       this.mesh.geometry.dispose();
@@ -117,150 +123,265 @@ export class CropView {
     this.textures.clear();
     this.materials = null;
     this.crop = null;
-    this.locator = null;
+    this.index = null;
+    this.regions = null;
+    this.highlight = null;
     this.hideMarker();
   }
 
-  /** The polygon being drawn in UV, laid onto the surface it will be projected to. */
-  setPolygon(points, closed) {
-    this.clearPolygon();
-    if (!this.locator || !points || points.length < 2) return;
-    for (const run of this.liftPath(points, closed)) this.addPolygonRun(run);
+  /** Texture is what the tooth looks like; curvature is where its edges are. Both keep
+   *  the region tint on top, so switching never loses track of what is selected. */
+  setShading(mode) {
+    this.shading = mode;
+    for (const material of this.materials ?? []) {
+      const map = material.userData.map ?? null;
+      material.map = mode === 'curvature' ? null : map;
+      // In curvature mode the vertex colours carry the reading, so the base has to be
+      // white and let them through untouched.
+      material.color.setHex(mode === 'curvature' || map ? 0xffffff : UNTEXTURED);
+      material.needsUpdate = true;
+    }
+    this.applyColors();
   }
 
-  /** Sampled 3D positions along the polygon, split into runs wherever the path leaves
-   *  the mapped region -- joining across a gap would draw a line that is not on the
-   *  surface at all. */
-  liftPath(points, closed) {
-    const count = points.length;
-    const limit = closed ? count : count - 1;
-    let perimeter = 0;
-    for (let i = 0; i < limit; i += 1) perimeter += uvDistance(points[i], points[(i + 1) % count]);
-    const step = Math.max(POLYGON_UV_STEP, perimeter / POLYGON_MAX_SAMPLES);
-    const lift = this.radius * 0.004;
+  setRegions(regions) {
+    this.regions = regions;
+    this.highlight = null;
+    this.applyColors();
+  }
 
-    const runs = [];
-    let run = [];
-    const sample = (u, v) => {
-      const hit = this.locateUv([u, v]);
-      if (!hit) {
-        if (run.length >= 6) runs.push(run);
-        run = [];
-        return;
+  /** Which region a face belongs to. A cut face straddles the curve, so it answers with
+   *  whichever side holds most of it -- that is the one the pointer is over. */
+  componentAt(face) {
+    if (!this.regions) return null;
+    const whole = this.regions.face_component[face];
+    if (whole >= 0) return whole;
+    const cut = this.regions.cutByFace.get(face);
+    if (!cut?.parts?.length) return null;
+    return cut.parts.reduce((best, part) => (part.fraction > best.fraction ? part : best)).component;
+  }
+
+  setHighlight(component) {
+    if (component === this.highlight) return false;
+    this.highlight = component;
+    this.applyColors();
+    return true;
+  }
+
+  /** Base shading times the region tint, written straight into the colour attribute.
+   *  A cut face is tinted by its coverage fraction, so the partial triangles along a
+   *  curve are visible as a softer band -- that band is exactly what gets exported. */
+  applyColors() {
+    if (!this.mesh || !this.crop) return;
+    const attribute = this.mesh.geometry.attributes.color;
+    const array = attribute.array;
+    const curvature = this.shading === 'curvature' ? this.crop.curvature : null;
+    const tint = new THREE.Color(REGION_TINT);
+    const faceCount = this.crop.local_faces.length;
+
+    for (let face = 0; face < faceCount; face += 1) {
+      const triangle = this.faceTriangle[face];
+      if (triangle < 0) continue;
+      const strength = this.tintStrength(face);
+      for (let corner = 0; corner < 3; corner += 1) {
+        const index = this.triIndices[triangle * 3 + corner];
+        let r = 1;
+        let g = 1;
+        let b = 1;
+        if (curvature) {
+          const color = curvatureColor(curvature[index]);
+          r = color[0];
+          g = color[1];
+          b = color[2];
+        }
+        if (strength > 0) {
+          r += (tint.r - r) * strength;
+          g += (tint.g - g) * strength;
+          b += (tint.b - b) * strength;
+        }
+        const at = (triangle * 3 + corner) * 3;
+        array[at] = r;
+        array[at + 1] = g;
+        array[at + 2] = b;
       }
-      run.push(
-        hit.position.x + hit.normal.x * lift,
-        hit.position.y + hit.normal.y * lift,
-        hit.position.z + hit.normal.z * lift
-      );
+    }
+    attribute.needsUpdate = true;
+  }
+
+  tintStrength(face) {
+    if (this.highlight === null || !this.regions) return 0;
+    if (this.regions.face_component[face] === this.highlight) return 0.62;
+    const cut = this.regions.cutByFace.get(face);
+    if (!cut) return 0;
+    const part = cut.parts.find((item) => item.component === this.highlight);
+    return part ? 0.62 * part.fraction : 0;
+  }
+
+  // -- drawing -------------------------------------------------------------------
+
+  makeTracer() {
+    return new StrokeTracer(this.crop);
+  }
+
+  /** Ray for a canvas point, then the nearest triangle along it, via the BVH. */
+  caster(camera, rect) {
+    const raycaster = new THREE.Raycaster();
+    const pointer = new THREE.Vector2();
+    return (screen) => {
+      if (!this.index) return null;
+      pointer.x = (screen.x / rect.width) * 2 - 1;
+      pointer.y = -((screen.y / rect.height) * 2 - 1);
+      raycaster.setFromCamera(pointer, camera);
+      const { origin, direction } = raycaster.ray;
+      return this.index.raycast([origin.x, origin.y, origin.z], [direction.x, direction.y, direction.z]);
     };
-
-    for (let i = 0; i < limit; i += 1) {
-      const a = points[i];
-      const b = points[(i + 1) % count];
-      const steps = Math.max(1, Math.ceil(uvDistance(a, b) / step));
-      for (let k = 0; k < steps; k += 1) {
-        const t = k / steps;
-        sample(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t);
-      }
-    }
-    const last = closed ? points[0] : points[count - 1];
-    sample(last[0], last[1]);
-    if (run.length >= 6) runs.push(run);
-    return runs;
   }
 
-  addPolygonRun(run) {
+  /** Where a `{ face, bary }` surface point actually is. */
+  positionOf(point) {
+    const tri = this.crop.local_faces[point.face];
+    const out = [0, 0, 0];
+    for (let corner = 0; corner < 3; corner += 1) {
+      const vertex = this.crop.local_vertices[tri[corner]];
+      out[0] += point.bary[corner] * vertex[0];
+      out[1] += point.bary[corner] * vertex[1];
+      out[2] += point.bary[corner] * vertex[2];
+    }
+    return out;
+  }
+
+  /** What fixes the cutting plane a drawn segment is traced along: the eye for a
+   *  perspective camera, the view direction for an orthographic one. The crop sits at
+   *  identity, so world coordinates are already the crop's own. */
+  viewer(camera) {
+    camera.updateMatrixWorld();
+    if (camera.isOrthographicCamera) {
+      const direction = camera.getWorldDirection(new THREE.Vector3());
+      return { direction: [direction.x, direction.y, direction.z] };
+    }
+    const eye = camera.getWorldPosition(new THREE.Vector3());
+    return { eye: [eye.x, eye.y, eye.z] };
+  }
+
+  /** Any position in the crop -> `[x, y, w]`. */
+  pointProjector(camera, rect) {
+    camera.updateMatrixWorld();
+    const point = new THREE.Vector4();
+    return (position) => {
+      point.set(position[0], position[1], position[2], 1)
+        .applyMatrix4(camera.matrixWorldInverse)
+        .applyMatrix4(camera.projectionMatrix);
+      const w = Math.abs(point.w) < 1e-12 ? 1e-12 : point.w;
+      return [((point.x / w) * 0.5 + 0.5) * rect.width, (-(point.y / w) * 0.5 + 0.5) * rect.height, w];
+    };
+  }
+
+  /** A line is drawn as one polyline through all of its points, even where the tracer
+   *  split it into runs.
+   *
+   *  A run ends where the drawn segment passes over a fold and the surface under it is no
+   *  longer the surface in front of the camera. Every point still lies on the straight
+   *  screen line, so joining across the break reads as the straight line it was drawn as;
+   *  the split is kept in the data, where it means something, rather than shown as a gap. */
+  setStrokes(strokes, pending, neighbors) {
+    this.clearStrokes();
+    for (const stroke of strokes ?? []) this.addRun(stroke.flat(), STROKE_COLOR);
+    if (pending?.length) this.addRun(pending.flat(), PENDING_COLOR);
+    for (const neighbor of neighbors ?? []) this.addRun(neighbor, NEIGHBOR_COLOR);
+  }
+
+  /** Depth-tested only, so a curve on the far side of the tooth is hidden rather than
+   *  drawn through it. The plane cut a segment is traced along genuinely dives into
+   *  fissures and round overhangs, so without this the line reads as a tangle. */
+  addRun(run, color) {
+    if (!run || run.length < 2 || !this.crop) return;
+    const positions = runPositions(this.crop, run, this.radius * STROKE_LIFT, this.vertexNormals);
     const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(run), 3));
-    // Same two-pass treatment as the marker: solid where the line is really in view,
-    // faint where the tooth is in front of it.
-    for (const layer of [{ depthTest: false, opacity: 0.35, order: 50 }, { depthTest: true, opacity: 1, order: 51 }]) {
-      const line = new THREE.Line(
-        geometry,
-        new THREE.LineBasicMaterial({
-          color: POLYGON_COLOR,
-          transparent: true,
-          opacity: layer.opacity,
-          depthTest: layer.depthTest,
-          depthWrite: false,
-        })
-      );
-      line.renderOrder = layer.order;
-      this.polygonGroup.add(line);
-    }
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    const line = new THREE.Line(geometry, new THREE.LineBasicMaterial({ color, depthTest: true }));
+    line.renderOrder = 50;
+    this.strokeGroup.add(line);
   }
 
-  clearPolygon() {
+  clearStrokes() {
     const geometries = new Set();
-    for (const line of this.polygonGroup.children) {
+    for (const line of this.strokeGroup.children) {
       geometries.add(line.geometry);
       line.material.dispose();
     }
     for (const geometry of geometries) geometry.dispose();
-    this.polygonGroup.clear();
+    this.strokeGroup.clear();
+    this.setAnchors([]);
   }
 
-  /** UV point -> the exact spot on the crop surface it came from. */
-  locateUv(point) {
-    if (!this.locator || !this.crop) return null;
-    const found = this.locator.locate(point[0], point[1]);
-    if (!found) return null;
-    return this.hitFromTriangle(found.triangle, found.bary);
+  /** The points the annotator actually clicked, so the line reads as something placed
+   *  rather than something that just appeared. Drawn without depth test: an anchor on the
+   *  far side of the tooth still shows where the line is pinned.
+   *
+   *  `highlight` is the index of the anchor the next click would land on -- the start
+   *  point when the line is close enough to be closed -- drawn larger and in the accent
+   *  colour so closing a loop is aiming at a target rather than guessing. */
+  setAnchors(positions, highlight = -1) {
+    for (const item of this.anchorGroup.children) {
+      item.geometry.dispose();
+      item.material.dispose();
+    }
+    this.anchorGroup.clear();
+    if (!positions?.length) return;
+    this.addAnchorPoints(positions, ANCHOR_COLOR, ANCHOR_SIZE);
+    if (highlight >= 0 && positions[highlight]) {
+      this.addAnchorPoints([positions[highlight]], ANCHOR_TARGET_COLOR, ANCHOR_TARGET_SIZE);
+    }
   }
 
-  /** Pointer ray -> the spot on the crop surface, reported back in UV coordinates. */
-  raycast(raycaster) {
-    if (!this.mesh) return null;
-    const hits = raycaster.intersectObject(this.mesh, false);
-    if (!hits.length) return null;
-    const hit = hits[0];
-    const triangle = hit.faceIndex;
-    const [ia, ib, ic] = this.triangleVertices(triangle);
-    const bary = THREE.Triangle.getBarycoord(
-      hit.point,
-      vector(this.crop.local_vertices[ia]),
-      vector(this.crop.local_vertices[ib]),
-      vector(this.crop.local_vertices[ic]),
-      new THREE.Vector3()
+  /** The point on an existing line that the next click would land on, if any. */
+  setSnapTarget(position) {
+    if (position) this.addAnchorPoints([position], SNAP_TARGET_COLOR, ANCHOR_TARGET_SIZE);
+  }
+
+  addAnchorPoints(positions, color, size) {
+    const array = new Float32Array(positions.length * 3);
+    for (const [index, position] of positions.entries()) array.set(position, index * 3);
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(array, 3));
+    const points = new THREE.Points(
+      geometry,
+      new THREE.PointsMaterial({
+        color,
+        size: this.radius * size,
+        sizeAttenuation: true,
+        // Depth-tested like the curves: a point behind the tooth should be behind it.
+        depthTest: true,
+        // A point sprite is a square; the disc texture is what makes it read as a dot,
+        // and alphaTest keeps it from needing to be sorted against the mesh.
+        map: discTexture(),
+        alphaTest: 0.5,
+        transparent: true,
+      })
     );
-    if (!bary) return null;
-    return this.hitFromTriangle(triangle, [bary.x, bary.y, bary.z]);
+    points.renderOrder = 55;
+    this.anchorGroup.add(points);
   }
 
-  triangleVertices(triangle) {
-    const t = triangle * 3;
-    return [this.triIndices[t], this.triIndices[t + 1], this.triIndices[t + 2]];
-  }
+  // -- pointer feedback ----------------------------------------------------------
 
-  hitFromTriangle(triangle, bary) {
-    const [ia, ib, ic] = this.triangleVertices(triangle);
-    const vertices = this.crop.local_vertices;
-    const uv = this.crop.uv;
-    const localFace = this.triLocalFace[triangle];
-    const position = new THREE.Vector3();
+  hitDetails(hit) {
+    if (!hit || !this.crop) return null;
     const normal = new THREE.Vector3();
-    for (const [weight, index] of [[bary[0], ia], [bary[1], ib], [bary[2], ic]]) {
-      position.x += weight * vertices[index][0];
-      position.y += weight * vertices[index][1];
-      position.z += weight * vertices[index][2];
-      normal.x += weight * this.vertexNormals[index * 3];
-      normal.y += weight * this.vertexNormals[index * 3 + 1];
-      normal.z += weight * this.vertexNormals[index * 3 + 2];
+    const tri = this.crop.local_faces[hit.face];
+    for (let corner = 0; corner < 3; corner += 1) {
+      const index = tri[corner];
+      normal.x += hit.bary[corner] * this.vertexNormals[index * 3];
+      normal.y += hit.bary[corner] * this.vertexNormals[index * 3 + 1];
+      normal.z += hit.bary[corner] * this.vertexNormals[index * 3 + 2];
     }
     if (normal.lengthSq() < 1e-20) normal.set(0, 0, 1);
     normal.normalize();
     return {
-      triangle,
-      localFace,
-      virtual: localFace < 0,
-      originalFace: localFace >= 0 ? this.crop.original_face_ids[localFace] : null,
-      position,
+      ...hit,
+      position: new THREE.Vector3(hit.point[0], hit.point[1], hit.point[2]),
       normal,
-      uv: [
-        bary[0] * uv[ia][0] + bary[1] * uv[ib][0] + bary[2] * uv[ic][0],
-        bary[0] * uv[ia][1] + bary[1] * uv[ib][1] + bary[2] * uv[ic][1],
-      ],
+      originalFace: this.crop.original_face_ids[hit.face],
     };
   }
 
@@ -271,8 +392,6 @@ export class CropView {
     }
     this.marker.position.copy(hit.position).addScaledVector(hit.normal, this.radius * 0.005);
     this.marker.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), hit.normal);
-    const color = hit.virtual ? MARKER_VIRTUAL : MARKER_ACCENT;
-    for (const ring of this.marker.userData.rings) ring.material.color.setHex(color);
     this.marker.visible = true;
   }
 
@@ -286,7 +405,6 @@ export class CropView {
  * drawn; the solid one is depth-tested and drawn after, covering the faint one exactly
  * wherever the spot is really in view. What is left showing faint is precisely the part
  * the surface is hiding -- per pixel, so a marker on a silhouette reads correctly too.
- * They share geometry, so the solid copy covers the faint one exactly by construction.
  */
 function makeMarker() {
   const group = new THREE.Group();
@@ -297,8 +415,26 @@ function makeMarker() {
   const hidden = markerLayer(shapes, { opacity: 0.34, depthTest: false, order: 60 });
   const visible = markerLayer(shapes, { opacity: 0.95, depthTest: true, order: 61 });
   group.add(hidden.ring, hidden.dot, visible.ring, visible.dot);
-  group.userData.rings = [hidden.ring, visible.ring];
   return group;
+}
+
+let disc = null;
+
+/** A soft-edged white disc, generated once, used to round off the anchor sprites. */
+function discTexture() {
+  if (disc) return disc;
+  const size = 64;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const context = canvas.getContext('2d');
+  context.fillStyle = '#fff';
+  context.beginPath();
+  context.arc(size / 2, size / 2, size / 2 - 2, 0, Math.PI * 2);
+  context.fill();
+  disc = new THREE.CanvasTexture(canvas);
+  disc.needsUpdate = true;
+  return disc;
 }
 
 function markerLayer(shapes, { opacity, depthTest, order }) {
@@ -321,54 +457,53 @@ function markerLayer(shapes, { opacity, depthTest, order }) {
   return { ring: ringMesh, dot: dotMesh };
 }
 
-function vector(point) {
-  return new THREE.Vector3(point[0], point[1], point[2]);
-}
-
-function uvDistance(a, b) {
-  return Math.hypot(b[0] - a[0], b[1] - a[1]);
+/** Blue where the surface is concave, red where it is convex -- the gingival margin and
+ *  the interdental contact both read as a dark line. */
+export function curvatureColor(value) {
+  const t = Math.max(-1, Math.min(1, value ?? 0));
+  if (t < 0) {
+    const a = -t;
+    return [(0.86 * (1 - a) + 0.33 * a), (0.88 * (1 - a) + 0.56 * a), (0.9 * (1 - a) + 1.0 * a)];
+  }
+  return [(0.86 * (1 - t) + 0.94 * t), (0.88 * (1 - t) + 0.42 * t), (0.9 * (1 - t) + 0.39 * t)];
 }
 
 /**
  * One non-indexed geometry for the whole crop, triangles sorted into groups so each
- * material (and the virtual fill patches) gets its own draw range. Non-indexed because
- * texture coordinates come from the OBJ per face corner, not per vertex.
+ * material gets its own draw range. Non-indexed because texture coordinates come from
+ * the OBJ per face corner, not per vertex.
  */
 function buildCropGeometry(crop) {
-  const patchKinds = new Map();
-  for (const patch of crop.virtual_patches ?? []) patchKinds.set(patch.centroid, patch.kind);
-
-  const entries = [];
-  for (let i = 0; i < crop.local_faces.length; i += 1) {
-    const material = crop.face_materials?.[i] ?? null;
-    entries.push({ tri: crop.local_faces[i], localFace: i, kind: 'material', material, key: `m:${material ?? ''}` });
-  }
-  for (const tri of crop.virtual_faces ?? []) {
-    const patchKind = tri.map((v) => patchKinds.get(v)).find(Boolean) ?? 'hole';
-    entries.push({ tri, localFace: -1, kind: 'virtual', patchKind, key: `v:${patchKind}` });
-  }
+  const entries = crop.local_faces.map((tri, localFace) => ({
+    tri,
+    localFace,
+    material: crop.face_materials?.[localFace] ?? null,
+  }));
   // Stable, so faces keep their relative order inside a material group.
-  entries.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  entries.sort((a, b) => String(a.material).localeCompare(String(b.material)));
 
-  const vertexNormals = computeVertexNormals(crop.local_vertices, crop.local_faces, crop.virtual_faces ?? []);
-
+  const vertexNormals = computeVertexNormals(crop.local_vertices, crop.local_faces);
   const count = entries.length;
   const positions = new Float32Array(count * 9);
   const normals = new Float32Array(count * 9);
   const uvs = new Float32Array(count * 6);
+  const colors = new Float32Array(count * 9).fill(1);
   const triIndices = new Int32Array(count * 3);
   const triLocalFace = new Int32Array(count);
+  const faceTriangle = new Int32Array(crop.local_faces.length).fill(-1);
 
   const groups = [];
   let currentKey = null;
   for (let t = 0; t < count; t += 1) {
     const entry = entries[t];
-    if (entry.key !== currentKey) {
-      currentKey = entry.key;
-      groups.push({ kind: entry.kind, material: entry.material ?? null, patchKind: entry.patchKind, start: t * 3, count: 0 });
+    const key = String(entry.material);
+    if (key !== currentKey) {
+      currentKey = key;
+      groups.push({ material: entry.material, start: t * 3, count: 0 });
     }
     groups[groups.length - 1].count += 3;
     triLocalFace[t] = entry.localFace;
+    faceTriangle[entry.localFace] = t;
 
     for (let corner = 0; corner < 3; corner += 1) {
       const index = entry.tri[corner];
@@ -382,7 +517,7 @@ function buildCropGeometry(crop) {
       normals[at + 1] = vertexNormals[index * 3 + 1];
       normals[at + 2] = vertexNormals[index * 3 + 2];
 
-      const texture = entry.localFace >= 0 ? crop.texture_uvs?.[entry.localFace]?.[corner] : null;
+      const texture = crop.texture_uvs?.[entry.localFace]?.[corner];
       if (texture && texture[0] !== null && texture[1] !== null) {
         uvs[(t * 3 + corner) * 2] = texture[0];
         uvs[(t * 3 + corner) * 2 + 1] = texture[1];
@@ -394,42 +529,14 @@ function buildCropGeometry(crop) {
   geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
   geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
   geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
   for (const [index, group] of groups.entries()) geometry.addGroup(group.start, group.count, index);
-  return { geometry, groups, triIndices, triLocalFace, vertexNormals };
+  return { geometry, groups, triIndices, triLocalFace, faceTriangle, vertexNormals };
 }
 
-/** Area-weighted vertex normals. Virtual faces only contribute where nothing else does,
- *  so the fill caps do not tilt the normals of the real rim vertices they share. */
-function computeVertexNormals(vertices, realFaces, virtualFaces) {
+/** Area-weighted vertex normals. */
+function computeVertexNormals(vertices, faces) {
   const normals = new Float32Array(vertices.length * 3);
-  accumulateNormals(normals, vertices, realFaces);
-  const orphans = [];
-  for (let v = 0; v < vertices.length; v += 1) {
-    if (normals[v * 3] === 0 && normals[v * 3 + 1] === 0 && normals[v * 3 + 2] === 0) orphans.push(v);
-  }
-  if (orphans.length && virtualFaces.length) {
-    const fallback = new Float32Array(vertices.length * 3);
-    accumulateNormals(fallback, vertices, virtualFaces);
-    for (const v of orphans) {
-      normals[v * 3] = fallback[v * 3];
-      normals[v * 3 + 1] = fallback[v * 3 + 1];
-      normals[v * 3 + 2] = fallback[v * 3 + 2];
-    }
-  }
-  for (let v = 0; v < vertices.length; v += 1) {
-    const x = normals[v * 3];
-    const y = normals[v * 3 + 1];
-    const z = normals[v * 3 + 2];
-    const length = Math.hypot(x, y, z);
-    if (length < 1e-20) continue;
-    normals[v * 3] = x / length;
-    normals[v * 3 + 1] = y / length;
-    normals[v * 3 + 2] = z / length;
-  }
-  return normals;
-}
-
-function accumulateNormals(normals, vertices, faces) {
   for (const tri of faces) {
     const a = vertices[tri[0]];
     const b = vertices[tri[1]];
@@ -449,110 +556,15 @@ function accumulateNormals(normals, vertices, faces) {
       normals[index * 3 + 2] += nz;
     }
   }
-}
-
-/**
- * Uniform grid over the UV triangles, in CSR layout, for point location on every
- * pointer move. A point inside a triangle is always inside that triangle's bounding
- * box, so looking only at the point's own cell never misses a hit.
- */
-class UvLocator {
-  constructor(uv, triIndices) {
-    this.uv = uv;
-    this.triIndices = triIndices;
-    const count = triIndices.length / 3;
-
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (let i = 0; i < triIndices.length; i += 1) {
-      const point = uv[triIndices[i]];
-      if (point[0] < minX) minX = point[0];
-      if (point[0] > maxX) maxX = point[0];
-      if (point[1] < minY) minY = point[1];
-      if (point[1] > maxY) maxY = point[1];
-    }
-    this.minX = minX;
-    this.minY = minY;
-    this.cells = Math.max(1, Math.min(256, Math.round(Math.sqrt(count / 2))));
-    this.stepX = (maxX - minX) / this.cells || 1;
-    this.stepY = (maxY - minY) / this.cells || 1;
-
-    const cellCount = this.cells * this.cells;
-    const starts = new Int32Array(cellCount + 1);
-    const bounds = new Int32Array(count * 4);
-    for (let t = 0; t < count; t += 1) {
-      const box = this.triangleCells(t);
-      bounds.set(box, t * 4);
-      for (let cy = box[1]; cy <= box[3]; cy += 1) {
-        for (let cx = box[0]; cx <= box[2]; cx += 1) starts[cy * this.cells + cx + 1] += 1;
-      }
-    }
-    for (let i = 0; i < cellCount; i += 1) starts[i + 1] += starts[i];
-    const items = new Int32Array(starts[cellCount]);
-    const cursor = starts.slice(0, cellCount);
-    for (let t = 0; t < count; t += 1) {
-      for (let cy = bounds[t * 4 + 1]; cy <= bounds[t * 4 + 3]; cy += 1) {
-        for (let cx = bounds[t * 4]; cx <= bounds[t * 4 + 2]; cx += 1) {
-          const cell = cy * this.cells + cx;
-          items[cursor[cell]] = t;
-          cursor[cell] += 1;
-        }
-      }
-    }
-    this.starts = starts;
-    this.items = items;
+  for (let v = 0; v < vertices.length; v += 1) {
+    const x = normals[v * 3];
+    const y = normals[v * 3 + 1];
+    const z = normals[v * 3 + 2];
+    const length = Math.hypot(x, y, z);
+    if (length < 1e-20) continue;
+    normals[v * 3] = x / length;
+    normals[v * 3 + 1] = y / length;
+    normals[v * 3 + 2] = z / length;
   }
-
-  triangleCells(triangle) {
-    const t = triangle * 3;
-    const a = this.uv[this.triIndices[t]];
-    const b = this.uv[this.triIndices[t + 1]];
-    const c = this.uv[this.triIndices[t + 2]];
-    return [
-      this.cellX(Math.min(a[0], b[0], c[0])),
-      this.cellY(Math.min(a[1], b[1], c[1])),
-      this.cellX(Math.max(a[0], b[0], c[0])),
-      this.cellY(Math.max(a[1], b[1], c[1])),
-    ];
-  }
-
-  cellX(x) {
-    return Math.max(0, Math.min(this.cells - 1, Math.floor((x - this.minX) / this.stepX)));
-  }
-
-  cellY(y) {
-    return Math.max(0, Math.min(this.cells - 1, Math.floor((y - this.minY) / this.stepY)));
-  }
-
-  locate(x, y) {
-    const cell = this.cellY(y) * this.cells + this.cellX(x);
-    for (let i = this.starts[cell]; i < this.starts[cell + 1]; i += 1) {
-      const triangle = this.items[i];
-      const bary = this.barycentric(triangle, x, y);
-      if (bary) return { triangle, bary };
-    }
-    return null;
-  }
-
-  barycentric(triangle, x, y) {
-    const t = triangle * 3;
-    const a = this.uv[this.triIndices[t]];
-    const b = this.uv[this.triIndices[t + 1]];
-    const c = this.uv[this.triIndices[t + 2]];
-    const e1x = b[0] - a[0];
-    const e1y = b[1] - a[1];
-    const e2x = c[0] - a[0];
-    const e2y = c[1] - a[1];
-    const denom = e1x * e2y - e1y * e2x;
-    if (Math.abs(denom) < 1e-18) return null;
-    const px = x - a[0];
-    const py = y - a[1];
-    const b1 = (px * e2y - py * e2x) / denom;
-    const b2 = (e1x * py - e1y * px) / denom;
-    const b0 = 1 - b1 - b2;
-    const eps = -1e-9;
-    return b0 >= eps && b1 >= eps && b2 >= eps ? [b0, b1, b2] : null;
-  }
+  return normals;
 }

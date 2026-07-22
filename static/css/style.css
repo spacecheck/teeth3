@@ -178,31 +178,23 @@ input[type="range"] {
 
 .workspace {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(360px, 48vw);
+  grid-template-columns: minmax(0, 1fr);
   min-width: 0;
   min-height: 0;
 }
 
-.viewport,
-.uv-panel {
+.viewport {
   position: relative;
   min-width: 0;
   min-height: 0;
 }
 
-.uv-panel {
-  border-left: 1px solid var(--line);
-  background: #101210;
-}
-
-#canvasHost,
-#uvCanvas {
+#canvasHost {
   width: 100%;
   height: 100%;
 }
 
-#canvasHost canvas,
-#uvCanvas {
+#canvasHost canvas {
   display: block;
 }
 
@@ -241,11 +233,6 @@ input[type="range"] {
 
   .workspace {
     grid-template-columns: 1fr;
-    grid-template-rows: minmax(0, 1fr) 42vh;
-  }
-
-  .uv-panel {
-    border-left: 0;
-    border-top: 1px solid var(--line);
+    grid-template-rows: minmax(0, 1fr);
   }
 }

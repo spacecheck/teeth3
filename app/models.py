@@ -37,54 +37,65 @@ class CropRequest(BaseModel):
     hit_point: list[float] = Field(min_length=3, max_length=3)
     view_direction: list[float] = Field(min_length=3, max_length=3)
     radius_mm: float = Field(gt=0)
+    # Instances the client is holding, which is not the same as the instances on disk:
+    # recording a tooth keeps it in the browser until the annotation is saved. The
+    # neighbouring boundaries a crop has to cut on come from here when it is supplied, so
+    # the tooth next door counts the moment it is drawn rather than the moment it is saved.
+    instances: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class CropPreview(BaseModel):
     selected_face_ids: list[int]
     face_count: int
     vertex_count: int
-    boundary_loop_count: int
-    handle_count: int = 0
-    hole_count: int = 0
-    ok_for_uv: bool
+    ok: bool
     message: str | None = None
 
 
-class UVCropResponse(CropPreview):
-    local_vertices: list[list[float]]
-    local_faces: list[list[int]]
-    original_vertex_ids: list[int]
-    original_face_ids: list[int]
-    uv: list[list[float]]
-    texture_uvs: list[list[list[float | None]]]
-    face_materials: list[str | None]
-    curvature: list[float]
-    virtual_faces: list[list[int]] = Field(default_factory=list)
-    virtual_patches: list[dict[str, Any]] = Field(default_factory=list)
-    holes_filled: int = 0
-    handles_cut: int = 0
-    neighbor_boundaries: list[dict[str, Any]] = Field(default_factory=list)
+class StrokePoint(BaseModel):
+    """One point of a drawn curve, on the crop's local indices.
+
+    Points that sit exactly on an edge carry a zero barycentric coordinate; the tracer
+    emits those twice, once per adjoining face, so the region solver can match the two
+    sides of the edge without a tolerance.
+    """
+
+    face: int
+    bary: list[float] = Field(min_length=3, max_length=3)
+
+
+class RegionRequest(BaseModel):
+    crop_token: str
+    strokes: list[list[StrokePoint]] = Field(default_factory=list)
+
+
+class InstanceRequest(RegionRequest):
+    component: int
 
 
 class AnnotationInstance(BaseModel):
+    """A saved tooth.
+
+    `strokes` is the record of what was actually drawn -- exact points on the original
+    scan -- and is the source of truth. `surface_labels` and `partial_faces` are the
+    discretisation of that curve onto triangles: whole faces, then the fraction of each
+    cut face that falls inside. Keeping both means an export can be regenerated at any
+    resolution without asking the annotator to draw again.
+    """
+
     id: str
     created_at: str
     crop: dict[str, Any]
-    uv_polygon: list[list[float]]
-    exact_boundary: list[dict[str, Any]]
-    surface_labels: list[int]
-    reused_segments: list[dict[str, Any]] = Field(default_factory=list)
+    strokes: list[dict[str, Any]] = Field(default_factory=list)
+    surface_labels: list[int] = Field(default_factory=list)
+    partial_faces: list[dict[str, Any]] = Field(default_factory=list)
+    area_mm2: float = 0.0
+    touches_crop_border: bool = False
 
 
 class AnnotationPayload(BaseModel):
-    version: int = 2
+    version: int = 3
     case_id: str
     jaw: str
     instances: list[AnnotationInstance] = Field(default_factory=list)
     updated_at: str | None = None
-
-
-class ProjectPolygonRequest(BaseModel):
-    crop: UVCropResponse
-    uv_polygon: list[list[float]]
-    reused_segments: list[dict[str, Any]] = Field(default_factory=list)
